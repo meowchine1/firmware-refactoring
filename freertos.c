@@ -78,14 +78,58 @@
 #include <stdarg.h>
 #include "version.h"
 
-// char fw[] =    "stm062025120401"; // stm062025102202.bin
 
-// MODE
-enum {
-	MODE_PROCEDURE,
-};
+/* ПАРАМЕТРЫ НАСТРОЙКИ ПРОЕКТА:
+ *
+ * РЕЖИМ ИЗМЕРЕНИЙ.
+   Включён на время опытов: задача нагревателя только измеряет ток
+   (электрод 1 включён / электрод 2 выключен, затем наоборот), выводит
+   значения на экран и в лог. ПИД, ШИМ и логика процедуры на нагрев не влияют.
+   После определения порогов режим выключается. */
+#define HEATER_MEASURE_MODE 1
 
-// STATE
+/* Период цикла измерений и длительность окна, когда нагреватель включён.
+   Нагреватель включён только на время замеров (остальное время выключен) —
+   это ограничивает нагрев электрода на стенде.
+   Для наблюдения полного цикла нагрева нового электрода (нагрев -> отключение
+   -> остывание -> включение) увеличьте MEASURE_ON_MS до 900. */
+#define MEASURE_CYCLE_MS   1000
+#define MEASURE_ON_MS      300
+
+/* Сколько замеров набираем за окно и с каким интервалом.
+   Минимум/максимум по выборке нужны, чтобы поймать дребезг контактов. */
+#define MEASURE_SAMPLES      16
+#define MEASURE_SAMPLE_GAP_MS 5
+#define HEATER_NO_CURRENT_SAMPLES 3
+
+#define HEATER_SETTLE_MS 5 /* пауза на установление тока при переключении электродов */
+
+#define NO_DS_HEATER_CURR_MIN   10
+#define NO_DS_HEATER_CURR_MAX   1400 // замер показал ток на уровне 800 - 1000. Ставим порог кз с запасом 900 * 1.5
+
+#define HEATER_CURR_NONE        5
+#define HEATER_LEAK_MAX 		30
+#define HEATER_SHORT_MAX  		NO_DS_HEATER_CURR_MAX
+
+#define MEASURE_HIST_BUCKETS  	32
+#define MEASURE_HIST_WIDTH    	128
+
+#define P1T_1 1249
+#define P1T_2 624
+#define P1T_3 416
+#define P1T_4 207
+#define P1T_5 138
+#define P1T_6 103
+#define TEMPERATURE_MIN 38
+#define TEMPERATURE_MAX 44
+#define COURSE_COUNT 6
+#define prog_count 6
+#define HeaterKoef 1
+
+#define LOG_BUFFER_SIZE 20
+#define LOG_LINE_HEIGHT 20
+#define VISIBLE_LINES 18
+
 enum {
 	STATE_TRUE,
 	STATE_FALSE,
@@ -104,13 +148,19 @@ enum {
 	STATE_DIAG,
 };
 
-// ERR
 enum {
-	ERR_NO, ERR_ON_MAX, ERR_ON_MIN, ERR_OFF_MIN, ERR_ON_TEST, ERR_OFF_TEST,
+	ERR_NO,
+	ERR_ON_MAX,
+	ERR_ON_MIN,
+	ERR_OFF_MIN,
+	ERR_ON_TEST,
+	ERR_OFF_TEST,
 };
 
 enum {
-	STATUS_OK, STATUS_ERR,
+	STATUS_INITIAL,
+	STATUS_OK,
+	STATUS_ERR
 };
 
 enum {
@@ -125,6 +175,7 @@ enum {
 	SCREEN_END,
 	SCREEN_FULL_END,
 	SCREEN_DIAG,
+	SCREEN_MEASURE,
 };
 
 enum cmd {
@@ -150,31 +201,11 @@ enum cmd {
 };
 
 enum beep_type {
-	BEEP_CLICK, BEEP_SPEAKER, BEEP_START, BEEP_ERR,
+	BEEP_CLICK,
+	BEEP_SPEAKER,
+	BEEP_START,
+	BEEP_ERR,
 };
-
-enum heater_type {
-	HEATER_WITH_DS, HEATER_WITHOUT_DS,
-};
-
-#define heater_without_ds_current_min 390
-#define heater_without_ds_current_max 490
-
-#define P1T_1 1249
-#define P1T_2 624
-#define P1T_3 416
-#define P1T_4 207
-#define P1T_5 138
-#define P1T_6 103
-#define temp_min 38
-#define temp_max 44
-#define course_count 6
-#define prog_count 6
-#define HeaterKoef 1
-
-#define LOG_BUFFER_SIZE 20
-#define LOG_LINE_HEIGHT 20
-#define VISIBLE_LINES 18
 
 int screen = SCREEN_INIT;
 int screen_change = 1;
@@ -188,6 +219,7 @@ bool P1_flg = true;
 bool P2_flg = true;
 int P1U = 0;
 int P2U = 0;
+
 #define SensorUpdateTime 1000	  // время опроса датчика в мс
 #define korr 1000				  //
 #define MaxPowerHeater 255		  // максимальная заданная мощность
@@ -200,21 +232,22 @@ int32_t regTmpDif; 			    // дифференциальное звено рег�
 int32_t regTmpErr; 		   	      // ошибка рассогласования температуры
 int32_t regTmpErrPrev; 		    // предыдущая ошибка рассогласования температуры
 bool click = false;
+
 uint8_t readBuffer[100];
 uint8_t writeBuffer[100];
 uint8_t read_buffer_uart[100];
 uint8_t write_buffer_uart[80];
-
 uint8_t buffer[100];
+
 xSemaphoreHandle screen_refresh;
 xSemaphoreHandle sUart;
 xSemaphoreHandle sPulse;
 xSemaphoreHandle sHeater;
 xSemaphoreHandle sDs;
 xSemaphoreHandle sTemperatureUpdate;
+xSemaphoreHandle sAdcDone;
 char prog_str[6];
 
-// dallas
 typedef struct {
 	// char[6] temperature_str; // "nn °C"
 	float temperature;
@@ -222,33 +255,37 @@ typedef struct {
 	uint8_t state;
 } dallas_t;
 
-// adc
 typedef struct {
 	uint16_t val;
 	uint8_t status;
-	uint8_t state;
+	//uint8_t state;
 } adc_t;
 
-// pid
 typedef struct {
 	uint8_t status;
 	uint8_t state;
-} pidt_t;
+} pid_t;
 
-// err
 typedef struct {
 	uint16_t val;
 	uint8_t state;
 } err_t;
 
-// current
 typedef struct {
 	uint16_t val;
 	uint16_t min;
 	uint16_t max;
 } current_t;
 
-// heater
+/* Классификация значения тока — дерево с диаграммы.  */
+typedef enum {
+	CUR_UNDEF = 0,      /* значения разбросались — плохое значение */
+	CUR_SHORT,          /* ток выше предела — КЗ */
+	//CUR_DS_HEATER,      /* DS-heater: ток в рабочем диапазоне */
+	CUR_NO_DS_HEATER,   /* no-DS-heater: электрод греет */
+	CUR_NO_DS_DONE,     /* no-DS-heater: нагрев достигнут, отключился сам */
+} current_class_t;
+
 typedef struct {
 	uint8_t status;
 	uint8_t state;
@@ -257,22 +294,48 @@ typedef struct {
 	current_t current;
 	dallas_t dallas;
 	adc_t adc;
-	pidt_t pid;
+	pid_t pid;
 } heater_t;
 
-//pulse
+/* Статистика измерений по электроду — инструмент определения порогов. */
+typedef struct {
+	uint16_t val;              /* последнее значение */
+	uint16_t min;              /* минимум по текущей выборке */
+	uint16_t max;              /* максимум по текущей выборке */
+	uint16_t med;              /* медиана — по ней принимается решение */
+	uint32_t sum;
+	uint32_t sample_cnt;       /* всего замеров */
+	uint32_t zero_cnt;         /* замеров с током ровно 0 */
+	uint32_t low_cnt;          /* замеров с током 1..NO_DS_HEATER_CURR_MAX */
+	uint32_t undef_cnt;        /* выборок, classified как плохие */
+	current_class_t cls;       /* класс последней выборки */
+	current_class_t prev_cls;  /* предыдущая — для фиксации переходов */
+	bool trans;                /* класс изменился */
+	/* Последний переход: когда электрод переключился, в какой класс
+	   и при каком токе. Для нового типа это и есть признак
+	   "нагрелся и отключился". */
+	current_class_t trans_to;  /* в какой класс перешли */
+	uint16_t trans_val;        /* ток в момент перехода */
+	uint32_t trans_ms;         /* время перехода, мс от старта прибора */
+	uint32_t hist[MEASURE_HIST_BUCKETS];
+	uint16_t buf[MEASURE_SAMPLES];   /* текущая выборка */
+} measure_t;
+
+static measure_t meas1;
+static measure_t meas2;
+static uint16_t meas_bg;          /* фон в начале цикла */
+static uint8_t measure_samples = MEASURE_SAMPLES;
+
 typedef struct {
 	uint8_t status;
 	uint8_t state;
 } pulse_t;
 
-// electrod
 typedef struct {
 	pulse_t pulse;
 	heater_t heater;
 } electrod_t;
 
-// procedure
 typedef struct {
 	uint8_t course;
 	uint8_t state;
@@ -286,7 +349,6 @@ typedef struct {
 	uint8_t cnt;
 } procedure_t;
 
-// config
 typedef struct {
 	uint8_t device_name[20];
 	uint8_t device_uuid[36];
@@ -295,7 +357,8 @@ typedef struct {
 	uint8_t mqtt_psw[10];
 	bool speeaker_enabled;
 	bool debug_enabled;
-	uint8_t heater_type;
+	// нет гарантии что подключат два одинаковых электрода
+	//uint8_t heater_type;
 } config_t;
 
 typedef struct {
@@ -306,14 +369,12 @@ typedef struct {
 } LogBuffer;
 
 LogBuffer debug_log = {0};
-
 config_t config;
 procedure_t proc;
-
-electrod_t electrod1; // with ds
+electrod_t electrod1; // with ds !!!
 electrod_t electrod2;
+uint16_t current_leak;
 uint16_t adc_res[4];
-
 procedure_t eeprom[7];
 /* USER CODE END Includes */
 
@@ -324,6 +385,140 @@ procedure_t eeprom[7];
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+/* ==================== 1. ИЗМЕРЕНИЕ ТОКА (новый слой) ==================== */
+
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc);
+uint16_t current_measurement(void);  // один замер канала АЦП (DMA+семафор)
+static current_class_t current_classify(uint16_t med_val, uint16_t max_val);
+static const char *current_class_str(current_class_t c);
+//static void heater_type_update(heater_t *e, current_class_t cls); // класс -> e->type
+static uint16_t measure_median(const uint16_t *v, uint8_t n);
+static uint16_t measure_avg(const measure_t *m);
+static bool measure_electrode(uint8_t n, measure_t *m); // включить->выборка->статистика->класс->тип
+
+/* ==================== 2. НАГРЕВАТЕЛИ (новый слой) ==================== */
+
+static void heater_switch(uint8_t n, uint8_t on);
+static void heater_all_off(void);
+// static void heater_leak_check(void);               // оба выключить + замерить фон/утечку
+static void heater_short_protection(heater_t *e, uint16_t current); // КЗ: гасим, ERR_ON_MAX
+static bool heater_leak_check(void);
+static void check_heater(uint8_t n);
+
+/* ==================== 3. ЭКРАН ==================== */
+
+static void DrawCurrents(void);                          // строка I1/I2/LEAK/типы
+static void display_log(void);                           // экран лога
+static void FillTriangle(void);
+static void FillSpeeker(int enable);
+static void DrawTemp(uint8_t type);                      // температура (электрод 1 — ds1820 один)
+static void DrawTimeProc(void);
+static void DrawStatusHeater(void);
+static void ClearTimeProc(void);
+static void screen_set(int new_screen);
+static void DrawHist(const uint32_t *hist, int x0, int y0, int h);
+static void DrawMeasure(void);
+
+/* ==================== 4. ЗВУК ==================== */
+
+static void beeep(int duration);                         // писк (блокирующий)
+static void beep_(uint8_t type);                         // CLICK/SPEAKER/START/ERR
+
+/* ==================== 5. FLASH-ХРАНИЛИЩЕ ==================== */
+
+static void writeProcedure(void);                        //  курсы -> 0x080A0000
+static void writeState(void);                            //  курс/сеанс -> 0x080E0000
+static void procedure_init(void);
+static void stateInit(void);
+static void readProcedure(void);                         //  + валидация
+static void readState(void);
+static void readConfig(void);
+static void writeConfig(void);                           //  -> 0x080C0000
+static void InitNewProc(void);                           // параметры курса -> proc
+
+/* ==================== 6. ПРОТОКОЛ: БУФЕРЫ И ПРИЁМ ==================== */
+
+static void array_init(void);                            // USB
+static void array_init_uart(void);                       // UART
+static bool check_readBuffer(void);                      // НЕ ВЫЗЫВАЕТСЯ (мёртвая)
+static uint8_t getWaitSize(uint8_t command);             // OOB при command==18
+static uint8_t getByte(void);                            // маркер 0xFF + круговой DMA
+static uint8_t read_command(void);                       //  поиск 0xFB
+static bool read_uart(void);                             // разбор кадра UART (без таймаута)
+static bool read_usb(void);                              // разбор кадра USB
+static void sendBuffer(uint8_t size);
+static uint8_t VCP_read(uint8_t *Buf, uint32_t Len);     // чтение из USB FIFO
+
+/* ==================== 7. ПРОТОКОЛ: ОБРАБОТЧИКИ КОМАНД ==================== */
+
+static uint8_t ping(uint8_t command);
+static uint8_t get_proc(uint8_t command);
+static uint8_t get_temp(uint8_t command);
+static uint8_t get_device_id(uint8_t command);
+static uint8_t get_config(uint8_t command);
+static uint8_t set_config(uint8_t command);
+static uint8_t set_proc(uint8_t command);
+static uint8_t in_diag(uint8_t command);
+static uint8_t out_diag(uint8_t command);
+static uint8_t set_click(uint8_t command);
+static uint8_t get_status(uint8_t command);
+static uint8_t get_fw(uint8_t command);
+
+/* ==================== 8. ИНИЦИАЛИЗАЦИЯ, ПИД, ПРОЧЕЕ ==================== */
+
+static void device_init(void);                           // пины бипера/подсветки
+static void electrod_init(void);
+static void heater_test_and_detect(void);                           // самодиагностика: КЗ -> E1 -> E2 -> тип
+static void pid_init(void);
+static void pid_calc(void);                              // ПИД по температуре electrod1
+static void proc_init(void);
+static void add_debug_log(const char *format, ...);      // запись в кольцевой лог
+static void prog2str(uint8_t prog);                      // "III"/"IV" для экрана
+
+/* ==================== 9. ЗАДАЧИ И КОЛБЭКИ ==================== */
+
+void StartDefaultTask(void const *argument);
+void StartTask01(void const *argument);
+void StartTask02(void const *argument);
+void StartTask03(void const *argument);
+void StartTask04(void const *argument);
+void StartTask05(void const *argument);
+void StartTask06(void const *argument);
+void StartTask08(void const *argument);
+void StartTask09(void const *argument);
+
+void Callback01(void const *argument);
+void Callback02(void const *argument);
+void Callback03(void const *argument);
+void Callback04(void const *argument);
+void Callback05(void const *argument);
+void Callback06(void const *argument);
+
+void MX_FREERTOS_Init(void);
+void vApplicationIdleHook(void);
+void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName);
+void vApplicationMallocFailedHook(void);
+void vApplicationGetIdleTaskMemory(StaticTask_t **, StackType_t **, uint32_t *);
+void vApplicationGetTimerTaskMemory(StaticTask_t **, StackType_t **, uint32_t *);
+
+/* Токи нагревателей в кодах АЦП + ток утечки.
+   Нужна для контроля порогов в натуре: значения сильно зависят от
+   конкретной партии электродов, шунта и питания.
+   Кадр перерисовывается раз в секунду (задача секунд даёт screen_refresh),
+   поэтому значения обновляются. */
+static void DrawCurrents(void) {
+	char str[40];
+
+	GUI_SetFont(&GUI_Font6x8);
+	GUI_SetColor(GUI_WHITE);
+
+	sprintf(str, "I1:%03u I2:%03u LEAK:%03u",
+			electrod1.heater.current.val,
+			electrod2.heater.current.val,
+			current_leak);
+	GUI_DispStringAt(str, 10, 300);
+}
 
 // Функция добавления записи в лог
 void add_debug_log(const char* format, ...) {
@@ -363,7 +558,7 @@ void display_log() {
 void proc_init(void) {
 	proc.state = STATE_INIT;
 	proc.time = 0;
-	proc.temperature = temp_min;
+	proc.temperature = TEMPERATURE_MIN;
 	proc.prog_type = 1;
 	proc.u1 = 0;
 	proc.f1 = 0;
@@ -371,38 +566,25 @@ void proc_init(void) {
 	proc.f2 = 0;
 }
 
-void init_readBuffer(void) {
-	memset((uint8_t*) &readBuffer, (uint8_t) 0x00, sizeof(readBuffer));
-}
-
-void init_writeBuffer(void) {
-	memset((uint8_t*) &writeBuffer, (uint8_t) 0x00, sizeof(writeBuffer));
-}
-
-void init_read_buffer_uart(void) {
-	memset((uint8_t*) &read_buffer_uart, (uint8_t) 0xff,
-			sizeof(read_buffer_uart));
-}
-
-void init_buffer(void) {
-	memset((uint8_t*) &buffer, (uint8_t) 0x00, sizeof(buffer));
+static void buf_clear(void *b, uint16_t n, uint8_t fill) {
+	memset(b, fill, n);
 }
 
 void array_init(void) {
-	init_readBuffer();
-	init_writeBuffer();
-	init_buffer();
+	buf_clear((uint8_t*) &readBuffer, sizeof(readBuffer), 0x00);
+	buf_clear((uint8_t*) &writeBuffer, sizeof(writeBuffer), 0x00);
+	buf_clear((uint8_t*) &buffer, sizeof(buffer), (uint8_t) 0x00);
 }
 
 void array_init_uart(void) {
-	init_read_buffer_uart();
-	init_writeBuffer();
-	init_buffer();
+	buf_clear((uint8_t*) &read_buffer_uart, sizeof(read_buffer_uart),  0xff);
+	buf_clear((uint8_t*) &writeBuffer, sizeof(writeBuffer), 0x00);
+	buf_clear((uint8_t*) &buffer, sizeof(buffer), (uint8_t) 0x00);
 }
 
 void eeprom_init(void) {
 	for (uint8_t i = 0; i < sizeof(eeprom) / sizeof(eeprom[0]); i++) {
-		eeprom[i].temperature = temp_min;
+		eeprom[i].temperature = TEMPERATURE_MIN;
 		eeprom[i].prog_type = 1;
 		eeprom[i].u1 = 0;
 		eeprom[i].f1 = 1;
@@ -460,12 +642,12 @@ void FillSpeeker(int enable) {
 
 void DrawTemp(uint8_t type) {
 	char str[10];
+	/* Тип один — новый электрод, ds1820 в нём нет: температуру нечем
+	   мерить, показываем "нагрев". */
+	(void) type;
 	if ( show_temp_blynk == 1 ) {
 		if (show_temp_state == 1) {
-			if (config.heater_type == HEATER_WITH_DS)
-				sprintf(str, "%d%s", (int) floor(electrod1.heater.dallas.temperature), "C   ");
-			else
-				sprintf(str, "\xcd\xc0\xc3\xd0\xc5\xc2");  // нагрев
+			sprintf(str, "\xcd\xc0\xc3\xd0\xc5\xc2");  // нагрев
 			show_temp_state = 0;
 		} else {
 			sprintf(str, "      ");
@@ -474,10 +656,7 @@ void DrawTemp(uint8_t type) {
 		GUI_DispStringAt(str, 20, 200);
 	} else {
 		show_temp_state = 1;
-		if (config.heater_type == HEATER_WITH_DS)
-			sprintf(str, "%d%s", (int) floor(electrod1.heater.dallas.temperature), "C   ");
-		else
-			sprintf(str, "\xcd\xc0\xc3\xd0\xc5\xc2");  // нагрев
+		sprintf(str, "\xcd\xc0\xc3\xd0\xc5\xc2");  // нагрев
 		GUI_DispStringAt(str, 20, 200);
 	}
 }
@@ -493,6 +672,12 @@ void DrawTimeProc(void) {
 	GUI_DispStringAt(str, 220, 200);
 }
 
+void ClearTimeProc(void) {
+	char str[18];
+	sprintf(str, "               ");
+	GUI_DispStringAt(str, 220, 200);
+}
+
 void DrawStatusHeater(void) {
 	// Статус нагревателя
 	if ((electrod1.heater.status == STATUS_ERR)
@@ -503,12 +688,6 @@ void DrawStatusHeater(void) {
 		GUI_SetColor(GUI_DARKGREEN);
 		GUI_DispStringAt("!", 100, 10);
 	}
-}
-
-void ClearTimeProc(void) {
-	char str[18];
-	sprintf(str, "               ");
-	GUI_DispStringAt(str, 220, 200);
 }
 
 void beeep(int duration) {
@@ -576,7 +755,6 @@ void writeProcedure(void) {
 	__HAL_FLASH_CLEAR_FLAG(
 			FLASH_FLAG_EOP | FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR | FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 	FLASH_Erase_Sector(FLASH_SECTOR_9, VOLTAGE_RANGE_3);
-//	 HAL_Delay(100);
 	osDelay(100);
 	// запись температуры
 	HAL_FLASH_Program(TYPEPROGRAM_BYTE, address++, eeprom[0].temperature);
@@ -595,22 +773,17 @@ void writeProcedure(void) {
 
 void writeState(void) {
 	uint32_t address = 0x080E0000;
-	// Стереть секторы
-	// Стираем память
 	HAL_FLASH_Unlock();
 	__HAL_FLASH_CLEAR_FLAG(
 			FLASH_FLAG_EOP | FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR | FLASH_FLAG_PGAERR | FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 	FLASH_Erase_Sector(FLASH_SECTOR_11, VOLTAGE_RANGE_3);
-//	 HAL_Delay(100);
 	osDelay(100);
 	// запись текущего курса
 	HAL_FLASH_Program(TYPEPROGRAM_BYTE, address++, proc.course);
 	// запись текущего сеанса
 	HAL_FLASH_Program(TYPEPROGRAM_BYTE, address++, proc.cnt);
 	// запись текущего времени
-//	 HAL_FLASH_Program(TYPEPROGRAM_BYTE, address++, proc.time);
 	HAL_FLASH_Lock();
-//	 HAL_Delay(100);
 	osDelay(100);
 }
 
@@ -630,8 +803,8 @@ void readProcedure(void) {
 	uint8_t err = 0;
 	uint32_t address = 0x080A0000;
 	eeprom[0].temperature = *(uint8_t*) (address++);
-	if (eeprom[0].temperature > temp_max) {
-		eeprom[0].temperature = temp_min;
+	if (eeprom[0].temperature > TEMPERATURE_MAX) {
+		eeprom[0].temperature = TEMPERATURE_MIN;
 		err = 1;
 	}
 	for (uint8_t i = 1; i < sizeof(eeprom) / sizeof(eeprom[0]); i++) {
@@ -678,7 +851,7 @@ void readState(void) {
 	uint32_t address = 0x080E0000;
 	// чтение текущего курса
 	proc.course = *(uint8_t*) (address++);
-	if (proc.course > course_count)
+	if (proc.course > COURSE_COUNT)
 		proc.course = 1;
 	if (proc.course == 0)
 		proc.course = 1;
@@ -741,8 +914,8 @@ void writeConfig(void) {
 void InitNewProc(void) {
 	// чтение температуры
 	proc.temperature = eeprom[0].temperature;
-	if (proc.temperature > temp_max) {
-		proc.temperature = temp_min;
+	if (proc.temperature > TEMPERATURE_MAX) {
+		proc.temperature = TEMPERATURE_MIN;
 	}
 	// чтение номера программы
 	proc.prog_type = eeprom[proc.course].prog_type;
@@ -811,7 +984,7 @@ void sendBuffer(uint8_t size) {
 
 uint8_t ping(uint8_t command) {
 	uint8_t idx = 0;
-	init_writeBuffer();
+	buf_clear((uint8_t*) &writeBuffer, sizeof(writeBuffer), 0x00);
 	writeBuffer[idx++] = 0xfb;
 	writeBuffer[idx++] = command;
 	writeBuffer[idx++] = 0x01;
@@ -823,7 +996,7 @@ uint8_t ping(uint8_t command) {
 uint8_t get_proc(uint8_t command) {
 	uint8_t idx = 0, crc = 0;
 	readProcedure();
-	init_writeBuffer();
+	buf_clear((uint8_t*) &writeBuffer, sizeof(writeBuffer), 0x00);
 	writeBuffer[idx++] = 0xfb;
 	writeBuffer[idx++] = command;
 	writeBuffer[idx++] = eeprom[0].temperature;
@@ -848,7 +1021,7 @@ uint8_t get_proc(uint8_t command) {
 
 uint8_t get_temp(uint8_t command) {
 	uint8_t idx = 0, crc = 0;
-	init_writeBuffer();
+	buf_clear((uint8_t*) &writeBuffer, sizeof(writeBuffer), 0x00);
 	crc = proc.temperature;
 	writeBuffer[idx++] = 0xfb;
 	writeBuffer[idx++] = command;
@@ -864,7 +1037,7 @@ uint8_t get_device_id(uint8_t command) {
 	// Чтение device id
 	uint8_t idx = 0, crc = 0;
 	static volatile uint32_t *UniqueID = (uint32_t*) 0x1FFF7A10;
-	init_writeBuffer();
+	buf_clear((uint8_t*) &writeBuffer, sizeof(writeBuffer), 0x00);
 	writeBuffer[idx++] = 0xfb;
 	writeBuffer[idx++] = command;
 	for (uint8_t i = 0; i < 12; i++)
@@ -878,7 +1051,7 @@ uint8_t get_device_id(uint8_t command) {
 
 uint8_t get_config(uint8_t command) {
 	uint8_t idx = 0, crc = 0;
-	init_writeBuffer();
+	buf_clear((uint8_t*) &writeBuffer, sizeof(writeBuffer), 0x00);
 	readConfig();
 	writeBuffer[idx++] = 0xfb;
 	writeBuffer[idx++] = command;
@@ -897,87 +1070,6 @@ uint8_t get_config(uint8_t command) {
 	writeBuffer[idx++] = crc & 0x7f;
 	writeBuffer[idx++] = 0xfe;
 	device_init();
-	return idx;
-}
-
-uint8_t set_temp(uint8_t command) {
-	uint8_t idx = 0, crc = 0;
-	writeBuffer[idx++] = 0xfb;
-	writeBuffer[idx++] = command;
-	proc.temperature = buffer[0];
-	for (uint8_t i = 1; i < idx; i++)
-		crc += writeBuffer[i];
-	writeBuffer[idx++] = crc & 0x7f;
-	writeBuffer[idx++] = 0xfe;
-	xSemaphoreGive(screen_refresh);
-	return idx;
-}
-
-uint8_t set_u1(uint8_t command) {
-	uint8_t idx = 0, crc = 0;
-	writeBuffer[idx++] = 0xfb;
-	writeBuffer[idx++] = command;
-	proc.u1 = buffer[0];
-	for (uint8_t i = 1; i < idx; i++)
-		crc += writeBuffer[i];
-	writeBuffer[idx++] = crc & 0x7f;
-	writeBuffer[idx++] = 0xfe;
-	xSemaphoreGive(screen_refresh);
-	xSemaphoreGive(sPulse);
-	return idx;
-}
-
-uint8_t set_f1(uint8_t command) {
-	uint8_t idx = 0, crc = 0;
-	writeBuffer[idx++] = 0xfb;
-	writeBuffer[idx++] = command;
-	proc.f1 = buffer[0];
-	for (uint8_t i = 1; i < idx; i++)
-		crc += writeBuffer[i];
-	writeBuffer[idx++] = crc & 0x7f;
-	writeBuffer[idx++] = 0xfe;
-	xSemaphoreGive(screen_refresh);
-	xSemaphoreGive(sPulse);
-	return idx;
-}
-
-uint8_t set_u2(uint8_t command) {
-	uint8_t idx = 0, crc = 0;
-	writeBuffer[idx++] = 0xfb;
-	writeBuffer[idx++] = command;
-	proc.u2 = buffer[0];
-	for (uint8_t i = 1; i < idx; i++)
-		crc += writeBuffer[i];
-	writeBuffer[idx++] = crc & 0x7f;
-	writeBuffer[idx++] = 0xfe;
-	xSemaphoreGive(screen_refresh);
-	xSemaphoreGive(sPulse);
-	return idx;
-}
-
-uint8_t set_f2(uint8_t command) {
-	uint8_t idx = 0, crc = 0;
-	writeBuffer[idx++] = 0xfb;
-	writeBuffer[idx++] = command;
-	proc.f2 = buffer[0];
-	for (uint8_t i = 1; i < idx; i++)
-		crc += writeBuffer[i];
-	writeBuffer[idx++] = crc & 0x7f;
-	writeBuffer[idx++] = 0xfe;
-	xSemaphoreGive(screen_refresh);
-	xSemaphoreGive(sPulse);
-	return idx;
-}
-
-uint8_t set_prog(uint8_t command) {
-	uint8_t idx = 0;
-	writeBuffer[idx++] = 0xfb;
-	writeBuffer[idx++] = command;
-	proc.prog_type = buffer[0];
-	writeBuffer[idx++] = command;
-	writeBuffer[idx++] = 0xfe;
-	xSemaphoreGive(screen_refresh);
-	xSemaphoreGive(sPulse);
 	return idx;
 }
 
@@ -1071,7 +1163,7 @@ uint8_t out_diag(uint8_t command) {
 uint8_t set_click(uint8_t command) {
 	uint8_t idx = 0;
 	click = true;
-	init_writeBuffer();
+	buf_clear((uint8_t*) &writeBuffer, sizeof(writeBuffer), 0x00);
 	writeBuffer[idx++] = 0xfb;
 	writeBuffer[idx++] = command;
 	writeBuffer[idx++] = 00;
@@ -1127,7 +1219,6 @@ uint8_t get_fw(uint8_t command) {
 	return idx;
 }
 
-
 bool check_readBuffer(void) {
 	uint8_t count = 0;
 	for (uint8_t i = 0; i < sizeof(readBuffer); i++) {
@@ -1135,7 +1226,7 @@ bool check_readBuffer(void) {
 			count++;
 	}
 	if (count > 1) {
-		init_readBuffer();
+		buf_clear((uint8_t*) &readBuffer, sizeof(readBuffer), 0x00);
 		return false;
 	}
 	return true;
@@ -1154,11 +1245,30 @@ uint8_t read_command() {
 	}
 }
 
+static uint8_t set_param(uint8_t command, uint8_t *dst, bool pulse) {
+	uint8_t idx = 0, crc = 0;
+
+	writeBuffer[idx++] = 0xfb;
+	writeBuffer[idx++] = command;
+	*dst = buffer[0];
+	for (uint8_t i = 1; i < idx; i++) {
+		crc += writeBuffer[i];
+	}
+	writeBuffer[idx++] = crc & 0x7f;
+	writeBuffer[idx++] = 0xfe;
+
+	xSemaphoreGive(screen_refresh);
+	if (pulse) {
+		xSemaphoreGive(sPulse);
+	}
+	return idx;
+}
+
 bool read_uart(void) {
 	// read cmd
 	uint8_t command, buffer_size, size = 0, crc = 0, crc_calc = 0,
 			cancel = 0xfc;
-	init_buffer();
+	buf_clear((uint8_t*) &buffer, sizeof(buffer), (uint8_t) 0x00);
 	command = read_command();
 	buffer_size = getWaitSize(command);
 	crc_calc = command;
@@ -1176,44 +1286,27 @@ bool read_uart(void) {
 		HAL_UART_Transmit(&huart1, &cancel, 1, 10);
 		return false;
 	}
-	if (command == CMD_PING) {
-		size = ping(command);
-	} else if (command == CMD_GET_PROC) {
-		size = get_proc(command);
-	} else if (command == CMD_SET_PROC) {
-		size = set_proc(command);
-	} else if (command == CMD_IN_DIAG) {
-		size = in_diag(command);
-	} else if (command == CMD_OUT_DIAG) {
-		size = out_diag(command);
-	} else if (command == CMD_SET_TEMP) {
-		size = set_temp(command);
-	} else if (command == CMD_SET_U1) {
-		size = set_u1(command);
-	} else if (command == CMD_SET_F1) {
-		size = set_f1(command);
-	} else if (command == CMD_SET_U2) {
-		size = set_u2(command);
-	} else if (command == CMD_SET_F2) {
-		size = set_f2(command);
-	} else if (command == CMD_SET_PROG) {
-		size = set_prog(command);
-	} else if (command == CMD_GET_DEVICE_ID) {
-		size = get_device_id(command);
-	} else if (command == CMD_GET_TEMP) {
-		size = get_temp(command);
-	} else if (command == CMD_GET_CONFIG) {
-		size = get_config(command);
-	} else if (command == CMD_SET_CONFIG) {
-		size = set_config(command);
-	} else if (command == CMD_CLICK) {
-		size = set_click(command);
-	} else if (command == CMD_GET_STATUS) {
-		size = get_status(command);
-	} else if (command == CMD_GET_FW) {
-		size = get_fw(command);
-	} else {
-		return false;
+	switch (command) {
+	case CMD_PING:          size = ping(command);          break;
+	case CMD_GET_PROC:      size = get_proc(command);      break;
+	case CMD_SET_PROC:      size = set_proc(command);      break;
+	case CMD_IN_DIAG:       size = in_diag(command);       break;
+	case CMD_OUT_DIAG:      size = out_diag(command);      break;
+	case CMD_SET_TEMP:      size = set_param(command, &proc.temperature, false); break;
+	case CMD_SET_U1:        size = set_param(command, &proc.u1,   true);  break;
+	case CMD_SET_F1:        size = set_param(command, &proc.f1,   true);  break;
+	case CMD_SET_U2:        size = set_param(command, &proc.u2,   true);  break;
+	case CMD_SET_F2:        size = set_param(command, &proc.f2,   true);  break;
+	case CMD_SET_PROG:      size = set_param(command, &proc.prog_type, true); break;
+	case CMD_GET_DEVICE_ID: size = get_device_id(command); break;
+	case CMD_GET_TEMP:      size = get_temp(command);      break;
+	case CMD_GET_CONFIG:    size = get_config(command);    break;
+	case CMD_SET_CONFIG:    size = set_config(command);    break;
+	case CMD_CLICK:         size = set_click(command);     break;
+	case CMD_GET_STATUS:    size = get_status(command);    break;
+	case CMD_GET_FW:        size = get_fw(command);        break;
+	default:
+		return false;                   /* неизвестная команда */
 	}
 	sendBuffer(size);
 	return true;
@@ -1224,7 +1317,7 @@ bool read_usb(void) {
 	// read cmd
 	uint8_t command, buffer_size, size = 0, crc = 0, crc_calc = 0,
 			cancel = 0xfc, idx;
-	init_buffer();
+	buf_clear((uint8_t*) &buffer, sizeof(buffer), (uint8_t) 0x00);
 	command = readBuffer[1];
 	buffer_size = getWaitSize(command);
 	crc_calc = command;
@@ -1243,49 +1336,35 @@ bool read_usb(void) {
 		CDC_Transmit_FS(&cancel, 1);
 		return false;
 	}
-	if (command == CMD_PING) {
-		size = ping(command);
-	} else if (command == CMD_GET_PROC) {
-		size = get_proc(command);
-	} else if (command == CMD_SET_PROC) {
-		size = set_proc(command);
-	} else if (command == CMD_IN_DIAG) {
-		size = in_diag(command);
-	} else if (command == CMD_OUT_DIAG) {
-		size = out_diag(command);
-	} else if (command == CMD_SET_TEMP) {
-		size = set_temp(command);
-	} else if (command == CMD_SET_U1) {
-		size = set_u1(command);
-	} else if (command == CMD_SET_F1) {
-		size = set_f1(command);
-	} else if (command == CMD_SET_U2) {
-		size = set_u2(command);
-	} else if (command == CMD_SET_F2) {
-		size = set_f2(command);
-	} else if (command == CMD_SET_PROG) {
-		size = set_prog(command);
-	} else if (command == CMD_GET_DEVICE_ID) {
-		size = get_device_id(command);
-	} else if (command == CMD_GET_TEMP) {
-		size = get_temp(command);
-	} else if (command == CMD_GET_CONFIG) {
-		size = get_config(command);
-	} else if (command == CMD_SET_CONFIG) {
-		size = set_config(command);
-	} else if (command == CMD_CLICK) {
-		size = set_click(command);
-	} else if (command == CMD_GET_STATUS) {
-		size = get_status(command);
-	} else {
-		return false;
+
+	switch (command) {
+	case CMD_PING:          size = ping(command);          break;
+	case CMD_GET_PROC:      size = get_proc(command);      break;
+	case CMD_SET_PROC:      size = set_proc(command);      break;
+	case CMD_IN_DIAG:       size = in_diag(command);       break;
+	case CMD_OUT_DIAG:      size = out_diag(command);      break;
+	case CMD_SET_TEMP:      size = set_param(command, &proc.temperature, false); break;
+	case CMD_SET_U1:        size = set_param(command, &proc.u1,   true);  break;
+	case CMD_SET_F1:        size = set_param(command, &proc.f1,   true);  break;
+	case CMD_SET_U2:        size = set_param(command, &proc.u2,   true);  break;
+	case CMD_SET_F2:        size = set_param(command, &proc.f2,   true);  break;
+	case CMD_SET_PROG:      size = set_param(command, &proc.prog_type, true); break;
+	case CMD_GET_DEVICE_ID: size = get_device_id(command); break;
+	case CMD_GET_TEMP:      size = get_temp(command);      break;
+	case CMD_GET_CONFIG:    size = get_config(command);    break;
+	case CMD_SET_CONFIG:    size = set_config(command);    break;
+	case CMD_CLICK:         size = set_click(command);     break;
+	case CMD_GET_STATUS:    size = get_status(command);    break;
+	case CMD_GET_FW:        size = get_fw(command);        break; // в исходной версии не было todo
+	default:
+		return false;                   /* неизвестная команда */
 	}
 	sendBuffer(size);
 	return true;
 }
 
 void pid_init(void) {
-	proc.temperature = temp_min;
+	proc.temperature = TEMPERATURE_MIN;
 	regTmpInt = 0;          // интегральное звено регулятора температуры
 	regTmpPr = 0; 	  	    // пропорциональное звено регулятора температуры
 	regTmpDif = 0; 			// дифференциальное звено регулятора температуры
@@ -1315,222 +1394,475 @@ void pid_calc(void) {
 	if (regTmpErr < -20)
 		CalcPowerHeater = 0;
 
-//	char str[100];
-//	sprintf(str, "power%02d", (int)CalcPowerHeater);
-//	GUI_DispStringAt(str, 210, 20);
-//	sprintf(str, "e1%02d", electrod1.heater.state);
-//	GUI_DispStringAt(str, 210, 40);
-//	sprintf(str, "e2%02d", electrod2.heater.state);
-//	GUI_DispStringAt(str, 210, 60);
-
 	electrod1.heater.power = CalcPowerHeater;
 	electrod2.heater.power = CalcPowerHeater;
 }
 
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc) {
-	HAL_ADC_Stop_DMA(&hadc1);
-	electrod1.heater.adc.state = STATE_END;
-	electrod2.heater.adc.state = STATE_END;
+	if (hadc->Instance != ADC1) {
+			return;
+	}
+
+	BaseType_t hp = pdFALSE;
+	xSemaphoreGiveFromISR(sAdcDone, &hp);
+	portYIELD_FROM_ISR(hp);       /* сразу переключиться на задачу */
 }
 
-uint16_t current_measurement(void) {
-	uint32_t timeout_ms;
-	HAL_ADC_MspInit(&hadc1);
-	electrod1.heater.adc.state = STATE_START;
-	electrod2.heater.adc.state = STATE_START;
-	HAL_ADC_Start_DMA(&hadc1, (uint32_t*) adc_res, 4);
-	timeout_ms = HAL_GetTick() + 50;
-	while ((electrod1.heater.adc.state != STATE_END)
-			&& (electrod2.heater.adc.state != STATE_END)) {
-		if (HAL_GetTick() > timeout_ms) {
-			electrod1.heater.adc.status = STATUS_ERR;
-			electrod2.heater.adc.status = STATUS_ERR;
-			break;
-		}
-		osDelay(1);
+
+/* Классификация тока. Тип один (новый электрод), ветки DS нет.
+   noDS       — электрод греет (ток в рабочем диапазоне)
+   noDS_DONE  — тока нет: электрод нагрелся и отключился сам
+   SHORT      — ток выше аварийного предела
+   undef      — значение вне диапазонов */
+static current_class_t current_classify(uint16_t med_val, uint16_t max_val) {
+	if (max_val > HEATER_SHORT_MAX) {
+		return CUR_SHORT;                       /* КЗ */
 	}
-	electrod1.heater.adc.status = STATUS_OK;
-	electrod2.heater.adc.status = STATUS_OK;
+	if (max_val <= HEATER_CURR_NONE) {
+		return CUR_NO_DS_DONE;                 /* тока нет — отключился */
+	}
+	if ((med_val >= NO_DS_HEATER_CURR_MIN)
+			&& (med_val <= NO_DS_HEATER_CURR_MAX)) {
+		return CUR_NO_DS_HEATER;               /* электрод греет */
+	}
+	return CUR_UNDEF;                          /* значение вне диапазонов */
+}
+
+static const char *current_class_str(current_class_t c) {
+	switch (c) {
+	case CUR_SHORT:        return "SHORT";
+	case CUR_NO_DS_HEATER: return "heating";
+	case CUR_NO_DS_DONE:   return "off";
+	case CUR_UNDEF:    	   return "undef";
+	}
+	return "?";
+}
+
+/* Медиана выборки — устойчива к единичным провалам. */
+static uint16_t measure_median(const uint16_t *v, uint8_t n) {
+	uint16_t tmp[MEASURE_SAMPLES];
+	uint8_t i, j;
+
+	if (n == 0) {
+		return 0;
+	}
+	for (i = 0; i < n; i++) {
+		tmp[i] = v[i];
+	}
+	for (i = 1; i < n; i++) {                  /* сортировка вставками */
+		uint16_t key = tmp[i];
+		for (j = i; j > 0 && tmp[j - 1] > key; j--) {
+			tmp[j] = tmp[j - 1];
+		}
+		tmp[j] = key;
+	}
+	return tmp[n / 2];
+}
+
+static uint16_t measure_avg(const measure_t *m) {
+	if (m->sample_cnt == 0) {
+		return 0;
+	}
+	return (uint16_t) (m->sum / m->sample_cnt);
+}
+
+/* ---------- Слой 1: Измерение тока ---------- */
+/* Признак достоверности последнего замера АЦП. */
+static bool current_ok;
+
+/* Измерить ток в общем канале ADC1_IN5.
+   Про электроды ничего не знает: канал-то один общий.
+   Признак достоверности — в current_ok. */
+uint16_t current_measurement(void) {
+	(void) xSemaphoreTake(sAdcDone, 0);      /* сбросить хвостовой токен */
+
+	if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *) adc_res, 4) != HAL_OK) {
+		current_ok = false;
+		return 0;
+	}
+
+	if (xSemaphoreTake(sAdcDone, pdMS_TO_TICKS(50)) != pdTRUE) {
+		HAL_ADC_Stop_DMA(&hadc1);
+		current_ok = false;
+		return 0;
+	}
+
+	HAL_ADC_Stop_DMA(&hadc1);
+	current_ok = true;
 	return (uint16_t) adc_res[0];
 }
 
-void heater1_on(void) {
-	HAL_GPIO_WritePin(Heater2_GPIO_Port, Heater2_Pin, GPIO_PIN_RESET);
-	HAL_GPIO_WritePin(Heater1_GPIO_Port, Heater1_Pin, GPIO_PIN_SET);
-	electrod1.heater.state = STATE_ON;
-	HAL_Delay(5);
-	electrod1.heater.current.val = current_measurement();
-	electrod2.heater.current.val = electrod1.heater.current.val;
-	if ((electrod1.heater.current.val > heater_without_ds_current_min)
-			&& (electrod1.heater.current.val < heater_without_ds_current_max)) {
-		config.heater_type = HEATER_WITHOUT_DS;
-		electrod1.heater.power = electrod2.heater.power = 255;
-	} else {
-		config.heater_type = HEATER_WITH_DS;
+/* ---------- Слой 2: только пины, без измерений ---------- */
+static void heater_switch(uint8_t n, uint8_t on) {
+	if (n == 1) {
+		HAL_GPIO_WritePin(Heater1_GPIO_Port, Heater1_Pin,
+				on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+		electrod1.heater.state = on ? STATE_ON : STATE_OFF;
+	} else if (n == 2) {
+		HAL_GPIO_WritePin(Heater2_GPIO_Port, Heater2_Pin,
+				on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+		electrod2.heater.state = on ? STATE_ON : STATE_OFF;
 	}
 }
 
-void heater_off(void) {
-	HAL_GPIO_WritePin(Heater1_GPIO_Port, Heater1_Pin, GPIO_PIN_RESET);
-	HAL_GPIO_WritePin(Heater2_GPIO_Port, Heater2_Pin, GPIO_PIN_RESET);
-	electrod1.heater.state = STATE_OFF;
-	HAL_Delay(5);
-	electrod1.heater.current.val = current_measurement();
-	electrod2.heater.current.val = electrod1.heater.current.val;
+/* ---------- Слой 3: включение с измерением ---------- */
+/* Аварийный предел тока: выше — короткое замыкание.
+   Общий для обоих типов: это катастрофический уровень (ток замыкания
+   примерно как у DS-heater, ≈500 и выше). Более мелкие отклонения
+   (например ток выше 20 у no-DS-heater) аварийными не являются. */
+
+/* Выключить оба и измерить ток утечки (контроль КЗ) */
+static void heater_all_off (void) {
+	heater_switch(1, 0);
+	heater_switch(2, 0);
 }
 
-void heater2_on(void) {
-	HAL_GPIO_WritePin(Heater1_GPIO_Port, Heater1_Pin, GPIO_PIN_RESET);
-	HAL_GPIO_WritePin(Heater2_GPIO_Port, Heater2_Pin, GPIO_PIN_SET);
-	electrod2.heater.state = STATE_ON;
-	HAL_Delay(5);
-	electrod1.heater.current.val = current_measurement();
-	electrod2.heater.current.val = electrod1.heater.current.val;
-	if ((electrod1.heater.current.val > heater_without_ds_current_min)
-			&& (electrod1.heater.current.val < heater_without_ds_current_max)) {
-		config.heater_type = HEATER_WITHOUT_DS;
-		electrod1.heater.power = electrod2.heater.power = 255;
+/* Выключить оба и измерить ток утечки (контроль КЗ) */
+
+
+/* После КЗ нагрев не возобновляем — строго до перезагрузки прибора.
+   Флаг статический: обнуляется только при старте, сбросить его в
+   рабочем режиме нельзя. */
+static bool heater_blocked;
+/* Аварийное отключение при КЗ — действия как в исходном коде:
+   гасим нагреватели, STATUS_ERR, ERR_ON_MAX, err.val = измеренный ток. */
+static void heater_short_protection(heater_t *e, uint16_t current) {
+	heater_all_off();
+
+	e->status = STATUS_ERR;
+	e->err.state = ERR_ON_MAX;
+	e->err.val = current;
+
+	// heater_blocked = true;                 /* ← нагрев больше не включаем */
+
+	add_debug_log("SHORT: I=%u", current);
+	xSemaphoreGive(screen_refresh);
+}
+
+static bool measure_electrode(uint8_t n, measure_t *m) {
+	uint16_t v;
+	uint16_t bucket;
+	uint8_t cnt = 0;
+	heater_t *e = (n == 1) ? &electrod1.heater : &electrod2.heater;
+
+	if (n == 1) {
+		heater_switch(2, 0);//heater2_switch(0);            /* второй электрод выключен */
+		heater_switch(1, 1); // heater1_switch(1);
+	} else if (n == 2) {
+		heater_switch(1, 0); //heater1_switch(0);
+		heater_switch(2, 1); //heater2_switch(1);
 	} else {
-		config.heater_type = HEATER_WITH_DS;
+		return false;
+	}
+	osDelay(HEATER_SETTLE_MS);        /* пауза на установление тока */
+
+	m->zero_cnt = 0;
+	m->low_cnt = 0;
+
+	for (uint8_t i = 0; (i < measure_samples) && (i < MEASURE_SAMPLES); i++) {
+		v = current_measurement();
+
+		/* ---- КЗ: реагируем сразу, не дожидаясь конца выборки ---- */
+		if (v > HEATER_SHORT_MAX) {
+#if !HEATER_MEASURE_MODE
+			/* Рабочий режим: гасим нагрев и прекращаем выборку. */
+			heater_short_protection(e, v);
+			e->current.val = v;
+			m->prev_cls = m->cls;
+			m->cls = CUR_SHORT;
+			m->trans = (m->cls != m->prev_cls);
+			return false;               /* выборка прервана */
+#endif
+			/* РЕЖИМ ИЗМЕРЕНИЙ: выборку НЕ прерываем и нагрев НЕ
+			   блокируем — пороги ещё неизвестны, а нам нужны реальные
+			   значения тока. Значение всё равно запишется ниже,
+			   а метка "SHORT" появится в current_classify(). */
+		}
+
+		m->buf[cnt++] = v;
+		m->sample_cnt++;
+		m->sum += v;
+
+		if (cnt == 1) {
+			m->val = v;
+			m->min = v;
+			m->max = v;
+		} else {
+			if (v < m->min) {
+				m->min = v;
+			}
+			if (v > m->max) {
+				m->max = v;
+			}
+			m->val = v;
+		}
+
+		/* 0 и "малый ток no-DS-heater" в гистограмме попадают в одну
+		   корзину — считаем их отдельно */
+		if (v == 0) {
+			m->zero_cnt++;
+		} else if (v <= NO_DS_HEATER_CURR_MAX) {
+			m->low_cnt++;
+		}
+
+		bucket = v / MEASURE_HIST_WIDTH;
+		if (bucket >= MEASURE_HIST_BUCKETS) {
+			bucket = MEASURE_HIST_BUCKETS - 1;
+		}
+		m->hist[bucket]++;
+
+		osDelay(MEASURE_SAMPLE_GAP_MS);
+	}
+
+	m->med = measure_median(m->buf, cnt);
+
+	/* Классификация выборки — единственное место, где это делается */
+	m->prev_cls = m->cls;
+	m->cls = current_classify(m->med, m->max);
+	m->trans = (m->cls != m->prev_cls);
+	if (m->cls == CUR_UNDEF) {
+		m->undef_cnt++;
+	}
+
+	/* Результат, статус, класс и тип — в тот электрод, который меряли */
+	e->current.val = m->val;
+	e->adc.status = current_ok ? STATUS_OK : STATUS_ERR;
+//	heater_type_update(e, m->cls);
+
+	return true;
+}
+
+
+/* Гистограмма распределения значений тока по корзинам.
+   Видны кластеры значений — основа для вывода закона определения. */
+static void DrawHist(const uint32_t *hist, int x0, int y0, int h) {
+	uint32_t max_cnt = 1;
+	const int bw = 6;
+
+	for (uint8_t i = 0; i < MEASURE_HIST_BUCKETS; i++) {
+		if (hist[i] > max_cnt) {
+			max_cnt = hist[i];
+		}
+	}
+	for (uint8_t i = 0; i < MEASURE_HIST_BUCKETS; i++) {
+		int bh = (int) ((uint32_t) h * hist[i] / max_cnt);
+		if (bh > 0) {
+			GUI_SetColor(GUI_GREEN);
+			GUI_FillRect(x0 + i * bw, y0 + (h - bh), x0 + i * bw + 4, y0 + h);
+		}
 	}
 }
 
-void heater1_power(uint8_t on) {
-	if (electrod1.heater.power == 0) {
-		heater_off();
+static void DrawMeasure(void) {
+	char str[48];
+	int sx = GUI_GetScreenSizeX();
+	int sy = GUI_GetScreenSizeY();
+
+	/* Рамка — границы экрана. Тёмно-серая на тёмно-зелёном фоне
+	   не видна, берём обычный серый. */
+	GUI_SetColor(GUI_GRAY);
+	GUI_DrawRect(0, 0, sx - 1, sy - 1);
+	GUI_DrawHLine(sx - 1, 0, sy - 1);
+	GUI_DrawVLine(0, 0, sy - 1);
+
+	/* ---- Одна пустая строка сверху (y=0) и один пустой столбец слева
+	   (x=8): текст начинается с y=17 и x=8, ничего не срезается. ---- */
+
+	/* Легенда: что означает каждое значение (шрифт 6x8) */
+	GUI_SetFont(&GUI_Font6x8);
+	GUI_SetColor(GUI_LIGHTGRAY);
+	GUI_DispStringAt("E1,E2=electrode I=current [min..max]", 8, 17);
+	GUI_DispStringAt("M=median LEAK=leak Z=zeros", 8, 26);
+
+	/* ---- Данные (шрифт 8x16, шаг строки 17 px) ---- */
+	GUI_SetFont(&GUI_Font8x16);
+	GUI_SetColor(GUI_WHITE);
+
+	/* Электрод 1: ток сейчас, разброс по выборке, медиана */
+	sprintf(str, "EL1 I=%4u [%4u..%4u]M%4u",
+			meas1.val, meas1.min, meas1.max, meas1.med);
+	GUI_DispStringAt(str, 8, 36);
+
+	/* Электрод 2 */
+	sprintf(str, "EL2 I=%4u [%4u..%4u]M%4u",
+			meas2.val, meas2.min, meas2.max, meas2.med);
+	GUI_DispStringAt(str, 8, 53);
+
+	/* Ток утечки (фон при выключенных нагревателях) и счётчик замеров
+	   с нулевым током (0 = греет, 16 = отключился) */
+	/* V: — значение опорного канала VREFINT (должно быть ~3000).
+	   Если и оно 4095 — сломан весь канал чтения, а не токовый вход. */
+	sprintf(str, "LEAK%4u  Z%lu/%lu  V:%u",
+			meas_bg, meas1.zero_cnt, meas2.zero_cnt, adc_res[2]);
+	GUI_DispStringAt(str, 8, 70);
+
+	/* Состояние электродов. При смене класса мигает переход "было -> стало". */
+	if (meas1.trans) {
+		sprintf(str, "E1 %s->%s", current_class_str(meas1.prev_cls),
+				current_class_str(meas1.cls));
+	} else {
+		sprintf(str, "E1 %s", current_class_str(meas1.cls));
+	}
+	GUI_DispStringAt(str, 8, 87);
+
+	if (meas2.trans) {
+		sprintf(str, "E2 %s->%s", current_class_str(meas2.prev_cls),
+				current_class_str(meas2.cls));
+	} else {
+		sprintf(str, "E2 %s", current_class_str(meas2.cls));
+	}
+	GUI_DispStringAt(str, 8, 104);
+
+	/* Последний переход: в какой класс ушли, при каком токе, на какой
+	   секунде. Хранится постоянно — видно и через секунды после события. */
+	if (meas1.trans_ms == 0) {
+		sprintf(str, "LAST1  ---        t:   0s");
+	} else {
+		sprintf(str, "LAST1 %-7s I%4u t:%3lus",
+				current_class_str(meas1.trans_to), meas1.trans_val,
+				(uint32_t) (meas1.trans_ms / 1000));
+	}
+	GUI_DispStringAt(str, 8, 121);
+
+	if (meas2.trans_ms == 0) {
+		sprintf(str, "LAST2  ---        t:   0s");
+	} else {
+		sprintf(str, "LAST2 %-7s I%4u t:%3lus",
+				current_class_str(meas2.trans_to), meas2.trans_val,
+				(uint32_t) (meas2.trans_ms / 1000));
+	}
+	GUI_DispStringAt(str, 8, 138);
+
+	/* Гистограммы: слева подпись "E1"/"E2", сама гистограмма правее.
+	   Это распределение всех замеров тока за всё время работы. */
+	GUI_SetColor(GUI_DARKGREEN);
+	GUI_FillRect(32, 155, 32 + MEASURE_HIST_BUCKETS * 6, 155 + 36);
+	GUI_FillRect(32, 197, 32 + MEASURE_HIST_BUCKETS * 6, 197 + 36);
+
+	GUI_SetColor(GUI_LIGHTGREEN);
+	DrawHist(meas1.hist, 32, 155, 36);
+	GUI_SetColor(GUI_GREEN);
+	DrawHist(meas2.hist, 32, 197, 36);
+
+	GUI_SetColor(GUI_WHITE);
+	GUI_DispStringAt("E1", 8, 155);
+	GUI_DispStringAt("E2", 8, 197);
+
+	/* Шкала значений АЦП — поверх столбиков, внизу гистограмм */
+	GUI_SetFont(&GUI_Font6x8);
+	GUI_SetColor(GUI_LIGHTGRAY);
+	GUI_DispStringAt("0", 32, 183);
+	GUI_DispStringAt("2048", 126, 183);
+	GUI_DispStringAt("4096", 198, 183);
+	GUI_DispStringAt("0", 32, 225);
+	GUI_DispStringAt("2048", 126, 225);
+	GUI_DispStringAt("4096", 198, 225);
+}
+
+static bool heater_leak_check(void) {
+
+	heater_all_off();
+	osDelay(HEATER_SETTLE_MS);
+
+	current_leak = current_measurement();
+
+	if (current_leak <= HEATER_LEAK_MAX) {
+		return true;
+	} else {
+
+	// влияют ли эти статусы на что то
+	electrod1.heater.status = STATUS_ERR;
+	electrod1.heater.err.state = ERR_OFF_MIN;
+	electrod1.heater.err.val = current_leak;
+
+	electrod2.heater.status = STATUS_ERR;
+	electrod2.heater.err.state = ERR_OFF_MIN;
+	electrod2.heater.err.val = current_leak;
+
+	return false;
+	}
+}
+
+/* Включение нагревателя N с контролем его тока.
+   Внутри используется measure_electrode(): гасит соседний электрод,
+   включает N, снимает выборку, обновляет статистику и тип.
+
+   Замер остаточного тока здесь НЕ делается: он идёт отдельным шагом
+   раз в такт, когда оба нагревателя выключены (heater_leak_check). */
+static void check_heater(uint8_t n) {
+	electrod_t *e = (n == 1) ? &electrod1 : &electrod2;
+	measure_t *m = (n == 1) ? &meas1 : &meas2;
+
+	/* После КЗ нагрев не включаем — строго до перезагрузки прибора. */
+	if (heater_blocked) {
 		return;
 	}
-	// if config.hea HEATER_WITH_DS
-	if (config.heater_type == HEATER_WITH_DS)
-		if (on == 1) {
-			heater1_on();
-			if (electrod1.heater.current.val < electrod1.heater.current.min) {
-				heater_off();
-				electrod1.heater.status = STATUS_ERR;
-				electrod1.heater.err.state = ERR_ON_MIN;
-				electrod1.heater.err.val = electrod1.heater.current.val;
-				return;
-			}
-			if (electrod1.heater.current.val > electrod1.heater.current.max) {
-				heater_off();
-				electrod1.heater.status = STATUS_ERR;
-				electrod1.heater.err.state = ERR_ON_MAX;
-				electrod1.heater.err.val = electrod1.heater.current.val;
-				return;
-			}
-			electrod1.heater.status = STATUS_OK;
-			electrod1.heater.err.state = ERR_NO;
-			add_debug_log("HEATER1_DS");
-		} else {
-			heater_off();
-			add_debug_log("HEATER1_DS");
-			if ((electrod2.heater.state == STATE_OFF)
-					&& (electrod1.heater.current.val
-							> electrod1.heater.current.min)) {
-				electrod1.heater.status = STATUS_ERR;
-				electrod1.heater.err.val = electrod1.heater.current.val;
-				electrod1.heater.err.state = ERR_OFF_MIN;
-			}
-		}
-	if (config.heater_type == HEATER_WITHOUT_DS) {
-		if (on == 1) {
-			heater1_on();
-			add_debug_log("HEATER1");
-			if (electrod1.heater.current.val > heater_without_ds_current_max) {
-				heater_off();
-				electrod1.heater.status = STATUS_ERR;
-				electrod1.heater.err.state = ERR_ON_MIN;
-				electrod1.heater.err.val = electrod1.heater.current.val;
-				return;
-			}
-			electrod1.heater.status = STATUS_OK;
-			electrod1.heater.err.state = ERR_NO;
-		} else {
-			heater_off();
-		}
-	}
-}
 
-void heater2_power(uint8_t on) {
-	if (electrod2.heater.power == 0) {
-		heater_off();
+	measure_electrode(n, m);            /* гасит соседа, включает N, меряет */
+
+	/* Запоминаем последний переход класса: он остаётся на экране
+	   постоянно, а не только на один цикл. */
+	if (m->trans) {
+		m->trans_to = m->cls;
+		m->trans_val = m->val;
+		m->trans_ms = HAL_GetTick();
+	}
+
+#if HEATER_MEASURE_MODE
+	/* РЕЖИМ ИЗМЕРЕНИЙ: пороги ещё неизвестны — по току решений не
+	   принимаем, только записываем значения. */
+	e->heater.status = STATUS_OK;
+	e->heater.err.state = ERR_NO;
+#else
+	/* Тип один — новый электрод (no-DS-heater). Он регулирует себя сам.
+	   Ток выше максимума — КЗ.
+	   ВНИМАНИЕ: ток ниже минимума здесь НЕ является ошибкой — у нового
+	   электрода это штатное состояние "нагрелся и отключился". */
+	if (e->heater.current.val > NO_DS_HEATER_CURR_MAX) {
+		heater_all_off();
+		e->heater.status = STATUS_ERR;
+		e->heater.err.state = ERR_ON_MAX;
+		e->heater.err.val = e->heater.current.val;
 		return;
 	}
-	if (config.heater_type == HEATER_WITH_DS)
-		if (on == 1) {
-			heater2_on();
-			if (electrod2.heater.current.val < electrod2.heater.current.min) {
-				heater_off();
-				electrod2.heater.err.val = electrod2.heater.current.val;
-				electrod2.heater.status = STATUS_ERR;
-				electrod2.heater.err.state = ERR_ON_MIN;
-				return;
-			}
-			if (electrod2.heater.current.val > electrod2.heater.current.max) {
-				heater_off();
-				electrod2.heater.status = STATUS_ERR;
-				electrod2.heater.err.state = ERR_ON_MAX;
-				electrod2.heater.err.val = electrod2.heater.current.val;
-				return;
-			}
-			electrod2.heater.status = STATUS_OK;
-			electrod2.heater.err.state = ERR_NO;
-			add_debug_log("HEATER2_DS");
-		} else {
-			heater_off();
-			add_debug_log("HEATER2_DS");
-			if ((electrod1.heater.state == STATE_OFF)
-					&& (electrod2.heater.current.val
-							> electrod2.heater.current.min)) {
-				electrod2.heater.err.val = electrod2.heater.current.val;
-				electrod2.heater.status = STATUS_ERR;
-				electrod2.heater.err.state = ERR_OFF_MIN;
-			}
-		}
-	if (config.heater_type == HEATER_WITHOUT_DS) {
-		if (on == 1) {
-			heater2_on();
-			add_debug_log("HEATER2");
-			if (electrod2.heater.current.val > heater_without_ds_current_max) {
-				heater_off();
-				electrod2.heater.status = STATUS_ERR;
-				electrod2.heater.err.state = ERR_ON_MIN;
-				electrod2.heater.err.val = electrod2.heater.current.val;
-				return;
-			}
-			electrod2.heater.status = STATUS_OK;
-			electrod2.heater.err.state = ERR_NO;
-		} else {
-			add_debug_log("HEATER2");
-			heater_off();
-		}
-	}
+
+	e->heater.status = STATUS_OK;
+	e->heater.err.state = ERR_NO;
+#endif
 }
 
 void electrod_init(void) {
 	electrod1.pulse.state = STATE_OFF;
-	electrod1.heater.dallas.temperature = temp_min;
-	// sprintf(electrod1.heater.dallas.temperature_str, "%d °C" ,temp_min);
-	electrod1.heater.status = STATUS_OK;
+	electrod1.heater.dallas.temperature = TEMPERATURE_MIN;
+	// sprintf(electrod1.heater.dallas.temperature_str, "%d °C" ,TEMPERATURE_MIN);
+	electrod1.heater.status = STATUS_INITIAL; //STATUS_OK;
 	electrod1.heater.err.state = ERR_NO;
 	electrod1.heater.err.val = 0;
-	electrod1.heater.dallas.status = STATUS_OK;
+	electrod1.heater.current.val = 0; // у второго эта инициализация есть а здесь не было. Добавила
+	electrod1.heater.dallas.status = STATUS_INITIAL; // STATUS_OK;
 	electrod1.heater.pid.state = STATE_OFF;
-	electrod1.heater.current.min = 30;
-	electrod1.heater.current.max = 600;
+	electrod1.heater.state = STATE_OFF;
+//	electrod1.heater.current.min = 30;
+//	electrod1.heater.current.max = 600;
 
 	electrod2.pulse.state = STATE_OFF;
-	electrod2.heater.dallas.temperature = temp_min;
-	electrod2.heater.status = STATUS_OK;
+	electrod2.heater.dallas.temperature = TEMPERATURE_MIN;
+	electrod2.heater.status = STATUS_INITIAL; // STATUS_OK;
 	electrod2.heater.err.state = ERR_NO;
 	electrod2.heater.err.val = 0;
 	electrod2.heater.current.val = 0;
-	electrod2.heater.dallas.status = STATUS_OK;
+	electrod2.heater.dallas.status = STATUS_INITIAL ;//STATUS_OK;
 	electrod2.heater.pid.state = STATE_OFF;
-	electrod2.heater.current.min = 30;
-	electrod2.heater.current.max = 600;
+	electrod2.heater.state = STATE_OFF;
+	// пороги электродов по идее идентичны
+//	electrod2.heater.current.min = 30;
+//	electrod2.heater.current.max = 600;
 
-	heater_off();
+	/* MX_FREERTOS_Init() выполняется до osKernelStart(),
+	   а osDelay() до старта планировщика -> HardFault (pxCurrentTCB == NULL).
+	   Пины нагревателей и так выключены: gpio.c:56 -> GPIO_PIN_RESET. */
+	// heater_all_off();
+
 }
 
 //void heater_definition() {
@@ -1547,74 +1879,129 @@ void electrod_init(void) {
 //	// определяем тип нагревателя
 //	heater1_on();
 //	// выключаем нагреватель
-//	heater_off();
+//	heater_all_off();
 //	electrod1.heater.pid.state = STATE_ON;
 //	electrod2.heater.pid.state = STATE_ON;
 //}
 
-void heater_test(void) {
-	// Отключаем pid
+
+void heater_test_and_detect(void) {
 	electrod1.heater.pid.state = STATE_OFF;
 	electrod2.heater.pid.state = STATE_OFF;
 
-	// Сбрасываем статус
 	electrod1.heater.status = STATUS_OK;
 	electrod2.heater.status = STATUS_OK;
 	electrod1.heater.err.state = ERR_NO;
 	electrod2.heater.err.state = ERR_NO;
 	electrod1.heater.err.val = 0;
 	electrod2.heater.err.val = 0;
-	// выключаем нагреватель
-	heater_off();
-	// проверяем на КЗ
 
-	// тока не должно быть
-	if (electrod1.heater.current.val > electrod1.heater.current.min) {
-		electrod1.heater.err.val = electrod1.heater.current.val;
-		electrod1.heater.err.state = ERR_OFF_TEST;
+	/* 1. Контроль КЗ: оба нагревателя выключены — тока быть не должно */
+
+	//  просто проверяем, при умеренной утечке ничего не делдаем
+	 heater_leak_check();
+
+
+	/* 2. Электрод 1 (электрод 2 на время замера выключен).
+	   	   Тип один — новый электрод. Годятся все штатные состояния:
+	     CUR_NO_DS_HEATER — ток в рабочем диапазоне, электрод греет,
+	     CUR_NO_DS_DONE   — тока нет, электрод нагрелся и отключился.
+	   Не годятся CUR_SHORT (КЗ) и CUR_UNDEF (значение вне диапазонов). */
+	if (!measure_electrode(1, &meas1)) {
+		return;                                  /* КЗ — уже обработано */
+	}
+	if (meas1.cls == CUR_SHORT) {
+		heater_all_off();
 		electrod1.heater.status = STATUS_ERR;
+		electrod1.heater.err.val = electrod1.heater.current.val;
+		electrod1.heater.err.state = ERR_ON_TEST;
+		xSemaphoreGive(screen_refresh);
 		return;
 	}
 
-	if (electrod2.heater.current.val > electrod2.heater.current.min) {
-		electrod2.heater.err.val = electrod2.heater.current.val;
-		electrod2.heater.err.state = ERR_OFF_TEST;
+	/* 3. Электрод 2 (электрод 1 на время замера выключен) */
+	if (!measure_electrode(2, &meas2)) {
+		return;                                  /* КЗ — уже обработано */
+	}
+
+	if (meas2.cls == CUR_SHORT) {
+		heater_all_off();
 		electrod2.heater.status = STATUS_ERR;
+		electrod2.heater.err.val = electrod2.heater.current.val;
+		electrod2.heater.err.state = ERR_ON_TEST;
+		xSemaphoreGive(screen_refresh);
 		return;
 	}
 
-	if (config.heater_type == HEATER_WITH_DS) {
-		// проверяем нагреватель1
-		heater1_on();
-		if ((electrod1.heater.current.val < electrod1.heater.current.min)
-				|| (electrod1.heater.current.val > electrod1.heater.current.max)) {
-			heater_off();
-			electrod1.heater.status = STATUS_ERR;
-			electrod1.heater.err.val = electrod1.heater.current.val;
-			electrod1.heater.err.state = ERR_ON_TEST;
-			xSemaphoreGive(screen_refresh);
-			return;
-		}
-		// проверяем нагреватель2
-		heater2_on();
-		if ((electrod2.heater.current.val < electrod2.heater.current.min)
-				|| (electrod2.heater.current.val > electrod2.heater.current.max)) {
-			heater_off();
-			electrod2.heater.status = STATUS_ERR;
-			electrod2.heater.err.val = electrod2.heater.current.val;
-			electrod2.heater.err.state = ERR_ON_TEST;
-			xSemaphoreGive(screen_refresh);
-			return;
-		}
-	}
-
-	heater_off();
+	heater_leak_check();
 
 	electrod1.heater.pid.state = STATE_ON;
 	electrod2.heater.pid.state = STATE_ON;
-
-	return;
 }
+//
+//void _heater_test(void) {
+//	// Отключаем pid
+//	electrod1.heater.pid.state = STATE_OFF;
+//	electrod2.heater.pid.state = STATE_OFF;
+//
+//	// Сбрасываем статус
+//	electrod1.heater.status = STATUS_OK;
+//	electrod2.heater.status = STATUS_OK;
+//	electrod1.heater.err.state = ERR_NO;
+//	electrod2.heater.err.state = ERR_NO;
+//	electrod1.heater.err.val = 0;
+//	electrod2.heater.err.val = 0;
+//	// выключаем нагреватель
+//	heater_all_off();
+//	// проверяем на КЗ
+//
+//	// тока не должно быть
+//	if (electrod1.heater.current.val > electrod1.heater.current.min) {
+//		electrod1.heater.err.val = electrod1.heater.current.val;
+//		electrod1.heater.err.state = ERR_OFF_TEST;
+//		electrod1.heater.status = STATUS_ERR;
+//		return;
+//	}
+//
+//	if (electrod2.heater.current.val > electrod2.heater.current.min) {
+//		electrod2.heater.err.val = electrod2.heater.current.val;
+//		electrod2.heater.err.state = ERR_OFF_TEST;
+//		electrod2.heater.status = STATUS_ERR;
+//		return;
+//	}
+//
+//	if (config.heater_type == HEATER_WITH_DS) { // неизвестен до выполнения методов  heater[X]_on()
+//		// проверяем нагреватель1
+//		heater1_on();
+//		if ((electrod1.heater.current.val < electrod1.heater.current.min)
+//				|| (electrod1.heater.current.val > electrod1.heater.current.max)) {
+//			heater_all_off();
+//			electrod1.heater.status = STATUS_ERR;
+//			electrod1.heater.err.val = electrod1.heater.current.val;
+//			electrod1.heater.err.state = ERR_ON_TEST;
+//			xSemaphoreGive(screen_refresh);
+//			return;
+//		}
+//		// проверяем нагреватель2
+//		heater2_on();
+//		if ((electrod2.heater.current.val < electrod2.heater.current.min)
+//				|| (electrod2.heater.current.val > electrod2.heater.current.max)) {
+//			heater_all_off();
+//			electrod2.heater.status = STATUS_ERR;
+//			electrod2.heater.err.val = electrod2.heater.current.val;
+//			electrod2.heater.err.state = ERR_ON_TEST;
+//			xSemaphoreGive(screen_refresh);
+//			return;
+//		}
+//	}
+//
+//	heater_all_off();
+//
+//	electrod1.heater.pid.state = STATE_ON;
+//	electrod2.heater.pid.state = STATE_ON;
+//
+//	return;
+//}
 
 void prog2str(uint8_t prog) {
 	switch (prog) {
@@ -1689,22 +2076,6 @@ extern bool TouchReadXY(uint16_t *px, uint16_t *py, bool isReadCorrected);
 extern GUI_CONST_STORAGE GUI_FONT GUI_FontCourierNew36_Bold_Cirillic;
 extern GUI_CONST_STORAGE GUI_FONT GUI_FontCourierNew47;
 /* USER CODE END FunctionPrototypes */
-
-void StartDefaultTask(void const *argument);
-void StartTask01(void const *argument);
-void StartTask02(void const *argument);
-void StartTask03(void const *argument);
-void StartTask04(void const *argument);
-void StartTask05(void const *argument);
-void StartTask06(void const *argument);
-void StartTask08(void const *argument);
-void StartTask09(void const *argument);
-void Callback01(void const *argument);
-void Callback02(void const *argument);
-void Callback03(void const *argument);
-void Callback04(void const *argument);
-void Callback05(void const *argument);
-void Callback06(void const *argument);
 
 extern void MX_USB_DEVICE_Init(void);
 void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
@@ -1812,6 +2183,7 @@ void MX_FREERTOS_Init(void) {
 	sDs = xSemaphoreCreateCounting(10, 0);
 	sTemperatureUpdate = xSemaphoreCreateCounting(10, 0);
 	sHeater = xSemaphoreCreateCounting(10, 0);
+	sAdcDone = xSemaphoreCreateCounting(1, 0);   /* max=1: лишний give не накопит */
 	/* USER CODE END RTOS_SEMAPHORES */
 
 	/* Create the timer(s) */
@@ -1858,8 +2230,8 @@ void MX_FREERTOS_Init(void) {
 	defaultTaskHandle = osThreadCreate(osThread(defaultTask), NULL);
 
 	/* definition and creation of myTaskDallas */
-	osThreadDef(myTaskDallas, StartTask01, osPriorityIdle, 0, 256);
-	myTaskDallasHandle = osThreadCreate(osThread(myTaskDallas), NULL);
+//	osThreadDef(myTaskDallas, StartTask01, osPriorityIdle, 0, 256);
+//	myTaskDallasHandle = osThreadCreate(osThread(myTaskDallas), NULL);
 
 	/* definition and creation of myTaskSignal */
 	osThreadDef(myTaskSignal, StartTask02, osPriorityIdle, 0, 256);
@@ -1931,7 +2303,7 @@ void StartTask01(void const *argument) {
 	for (;;) {
 		if ( xSemaphoreTake( sDs, delay ) != pdPASS) {
 			electrod1.heater.dallas.status = STATUS_ERR;
-			electrod1.heater.dallas.temperature = temp_min;
+			electrod1.heater.dallas.temperature = TEMPERATURE_MIN;
 			electrod1.heater.power = 50;
 			electrod2.heater.power = 50;
 			xSemaphoreGive(sTemperatureUpdate);
@@ -2045,7 +2417,7 @@ void StartTask03(void const *argument) {
 		if (RX_FIFO.head != RX_FIFO.tail) {
 			idx = (((RX_FIFO.head) - 1) & ((FIFO_SIZE) - 1));
 			if ((RX_FIFO.data[idx] == 0xFE)) {
-				init_readBuffer();
+				buf_clear((uint8_t*) &readBuffer, sizeof(readBuffer), 0x00);
 				if (VCP_read(readBuffer, 200) > 0)
 					read_usb();
 			}
@@ -2099,7 +2471,7 @@ void StartTask04(void const *argument) {
 						beep_(BEEP_CLICK);
 						writeState();
 					} else if (proc.state == STATE_RUN) {
-						proc.temperature = temp_min;
+						proc.temperature = TEMPERATURE_MIN;
 						proc.state = STATE_PAUSE;
 						screen_set(SCREEN_PAUSE);
 						xSemaphoreGive(screen_refresh);
@@ -2136,12 +2508,26 @@ void StartTask05(void const *argument) {
 	/* Infinite loop */
 	//Screen task
 	// http://crypt-online.ru/crypts/text2hex/
+#if HEATER_MEASURE_MODE
+	/* РЕЖИМ ИЗМЕРЕНИЙ: рисуем ТОЛЬКО экран измерений.
+	   Экраны процедуры здесь отключены полностью — значит, логика процедуры
+	   (screen_set из задачи секунд) нам больше не мешает, и очистка экрана
+	   получается одна, а не две. */
+	GUI_SetBkColor(GUI_DARKGREEN);
+	GUI_Clear();
+
+	for (;;) {
+		xSemaphoreTake(screen_refresh, portMAX_DELAY);
+		DrawMeasure();
+	}
+#else
 	char str[20];
 	int tr = 0;
 	int screenShiftY = 15;
 	for (;;) {
 		//  GRAPHICS_MainTask
 		xSemaphoreTake(screen_refresh, portMAX_DELAY);
+
 		if (screen_change == 1) {
 			GUI_SetBkColor(GUI_DARKGREEN);
 			GUI_Clear();
@@ -2177,7 +2563,16 @@ void StartTask05(void const *argument) {
 				ClearTimeProc();
 				tr = 0;
 			}
-		} else if (screen == SCREEN_START) {
+		}
+		else if (screen == SCREEN_MEASURE) {
+			/* Экран обновляется каждый раз — очищаем: иначе останутся
+			   "призраки" прежних цифр и прежней нормировки гистограммы */
+			GUI_SetBkColor(GUI_DARKGREEN);
+			GUI_Clear();
+			DrawMeasure();
+		}
+
+		else if (screen == SCREEN_START) {
 			// Статус нагревателя
 			DrawStatusHeater();
 			GUI_SetFont(&GUI_FontCourierNew36_Bold_Cirillic);
@@ -2199,6 +2594,7 @@ void StartTask05(void const *argument) {
 			sprintf(str, "%03d", proc.cnt);
 			GUI_DispStringAt(str, 240, 10);
 			DrawTimeProc();
+			DrawCurrents();
 		} else if (screen == SCREEN_COURSE) {
 			// Номер курса
 			GUI_SetFont(&GUI_FontCourierNew47);
@@ -2232,6 +2628,7 @@ void StartTask05(void const *argument) {
 			sprintf(str, "%03d", proc.cnt);
 			GUI_DispStringAt(str, 240, 10);
 			DrawTimeProc();
+			DrawCurrents();
 		} else if (screen == SCREEN_PROC_END) {
 			// Процедура завершена
 			GUI_SetFont(&GUI_FontCourierNew47);
@@ -2289,6 +2686,7 @@ void StartTask05(void const *argument) {
 		}
 		osDelay(1);
 	}
+#endif
 
 	/* USER CODE END StartTask05 */
 }
@@ -2318,15 +2716,15 @@ void StartTask06(void const *argument) {
 		if (proc.state == STATE_INIT) {
 			if (proc.cnt == 0) {
 				uint8_t course_current = proc.course;
-				proc.course = course_count;
-				for (uint8_t i = course_current + 1; i < course_count; i++) {
+				proc.course = COURSE_COUNT;
+				for (uint8_t i = course_current + 1; i < COURSE_COUNT; i++) {
 					if (eeprom[i].cnt > 0) {
 						proc.course = i;
 						break;
 					}
 				}
 				proc.cnt = eeprom[proc.course].cnt;
-				if ((proc.course <= course_count) && (proc.cnt > 0)) {
+				if ((proc.course <= COURSE_COUNT) && (proc.cnt > 0)) {
 					InitNewProc();
 					proc.state = STATE_SHOW_COURSE;
 					screen_set(SCREEN_COURSE);
@@ -2345,7 +2743,7 @@ void StartTask06(void const *argument) {
 			osDelay(500);
 		} else if (proc.state == STATE_SHOW_COURSE) {
 			InitNewProc();
-			proc.temperature = temp_min;
+			proc.temperature = TEMPERATURE_MIN;
 			proc.state = STATE_START;
 			screen_set(SCREEN_START);
 			xSemaphoreGive(screen_refresh);
@@ -2423,55 +2821,120 @@ void StartTask06(void const *argument) {
  * @param argument: Not used
  * @retval None
  */
+#define HEATER_SLOT_MS   1000    /* такт: процедура замеров раз в секунду */
+/* Мощность нагревателя, % от полной (0..255). Тип один — новый электрод,
+   он регулирует себя сам, поэтому 255 = постоянное питание. */
+#define HEATER_POWER_100   255
 
+/* Обычный режим: оба электрода работают
+   - no-DS-heater (новый): питание постоянно, 100 % — регулирует сам электрод.
+   - DS-heater (старый): ШИМ по мощности ПИДа, оба электрода синхронно. */
+static void heater_work_until(uint32_t t_end) {
+	/* Нагрев не включаем, если нагреватель в ошибке (КЗ, обрыв) */
+	if (heater_blocked
+			|| (electrod1.heater.status == STATUS_ERR)
+			|| (electrod2.heater.status == STATUS_ERR)) {
+		heater_all_off();
+		while (HAL_GetTick() < t_end) {
+			osDelay(10);
+		}
+		return;
+	}
+
+	/* Тип один — новый электрод (no-DS-heater).
+	   Питание постоянное (100 %), температуру регулирует сам электрод
+	   (LM358 + NTC): как только электрод достиг температуры, он сам
+	   разрывает цепь и ток пропадает. ШИМ по мощности ПИДа не нужен.
+	   HEATER_POWER_100 = 255 — греть постоянно, 0 — не греть. */
+	uint32_t t_now = HAL_GetTick();
+	uint32_t on_ms = ((uint32_t) (t_end - t_now) * HEATER_POWER_100)
+			/ MaxPowerHeater;
+	uint32_t t_off = t_now + on_ms;
+
+	heater_switch(1, 1);
+	heater_switch(2, 1);
+	while (HAL_GetTick() < t_off) {
+		osDelay(1);
+	}
+	heater_switch(1, 0);
+	heater_switch(2, 0);
+	while (HAL_GetTick() < t_end) {
+		osDelay(1);
+	}
+}
 /* USER CODE END Header_StartTask08 */
 void StartTask08(void const *argument) {
 	/* USER CODE BEGIN StartTask08 */
-	/* Infinite loop */
-	// heater
-	electrod1.heater.power = electrod2.heater.power = 50;
+
+#if HEATER_MEASURE_MODE
+	/* ---- РЕЖИМ ИЗМЕРЕНИЙ ----
+	   Работает как рабочий режим. Раз в секунду добавляется процедура
+	   замера (остаточный ток -> ток E1 -> ток E2), а значения выводятся
+	   на экран и в лог. */
+
+	for (;;) {
+		if (heater_blocked) {
+			/* После КЗ работа электродов прекращается НАВСЕГДА,
+			   до перезагрузки прибора. */
+			heater_all_off();
+			vTaskSuspend(NULL);
+		}
+		uint32_t t0 = HAL_GetTick();
+		xSemaphoreGive(screen_refresh);
+		heater_leak_check();// какие действия при утечке? Пока просто статистику собираем
+		meas_bg = current_leak;
+		check_heater(1);
+		check_heater(2);
+
+		heater_work_until(t0 + HEATER_SLOT_MS); /* --- Обычный режим до конца такта --- */
+
+		add_debug_log("BG:%u D1:%u[%u..%u]m%u D2:%u[%u..%u]m%u T:%d",
+				meas_bg,
+				meas1.val, meas1.min, meas1.max, meas1.med,
+				meas2.val, meas2.min, meas2.max, meas2.med,
+				(int) electrod1.heater.dallas.temperature);
+
+		if (meas1.trans) {
+			add_debug_log("** E1 %s -> %s at I=%u T:%d",
+					current_class_str(meas1.prev_cls),
+					current_class_str(meas1.cls), meas1.val,
+					(int) electrod1.heater.dallas.temperature);
+		}
+		if (meas2.trans) {
+			add_debug_log("** E2 %s -> %s at I=%u T:%d",
+					current_class_str(meas2.prev_cls),
+					current_class_str(meas2.cls), meas2.val,
+					(int) electrod1.heater.dallas.temperature);
+		}
+
+		xSemaphoreGive(screen_refresh);
+	}
+#else
+	// electrod1.heater.power = electrod2.heater.power = 50;
 	int Pulse = 4;
 	float MinTime = SensorUpdateTime / 255;
 	float duration = 0;
 	int state = 0;
-	heater_test();
-	pid_init();
+	heater_test_and_detect();
+	// pid_init();
 
 	for (;;) {
-		// to 0
-		if ( xSemaphoreTake(sHeater, 1000 ) != pdPASS) {
-			if (state == 0) {
-				state = 1;
-				heater1_power(0);
-				heater2_power(0);
-				add_debug_log("I1: %u I2: %u off", electrod1.heater.current.val, electrod2.heater.current.val);
-				duration = (MaxPowerHeater - electrod2.heater.power * MinTime)
-						/ Pulse;
-				osTimerStart(HeaterTimerHandle, duration);
-			} else if (state == 1) {
-				// начинаем цикл
-				// включаем 1 элекрод
-				state = 2;
-				heater1_power(1);
-				add_debug_log("I1: %u on", electrod1.heater.current.val);
-				duration = (electrod1.heater.power * MinTime) / Pulse;
-				osTimerStart(HeaterTimerHandle, duration);
-			} else if (state == 2) {
-				// начинаем цикл
-				// включаем 2 элекрод
-				state = 0;
-				heater2_power(1);
-				add_debug_log("I2: %u on", electrod2.heater.current.val);
-				duration = (electrod2.heater.power * MinTime) / Pulse;
-				osTimerStart(HeaterTimerHandle, duration);
-			} else {
-				state = 0;
-				heater1_power(0);
-				heater2_power(0);
-			}
+		uint32_t t0 = HAL_GetTick();
+
+		if (heater_blocked) {
+			/* После КЗ: ничего не включаем — ни измерения, ни работу */
+			heater_all_off();
+			vTaskSuspend(NULL);
 		}
-		osDelay(1);
+		/* --- Процедура замера: раз в секунду --- */
+		heater_leak_check();
+		check_heater(1);
+		check_heater(2);
+
+		heater_work_until(t0 + HEATER_SLOT_MS);
 	}
+
+#endif
 	/* USER CODE END StartTask08 */
 }
 
