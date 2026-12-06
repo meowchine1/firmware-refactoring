@@ -86,7 +86,7 @@
    (электрод 1 включён / электрод 2 выключен, затем наоборот), выводит
    значения на экран и в лог. ПИД, ШИМ и логика процедуры на нагрев не влияют.
    После определения порогов режим выключается. */
-#define HEATER_MEASURE_MODE 1
+#define HEATER_MEASURE_MODE 0
 
 /* Период цикла измерений и длительность окна, когда нагреватель включён.
    Нагреватель включён только на время замеров (остальное время выключен) —
@@ -104,15 +104,26 @@
 
 #define HEATER_SETTLE_MS 5 /* пауза на установление тока при переключении электродов */
 
-#define NO_DS_HEATER_CURR_MIN   10
-#define NO_DS_HEATER_CURR_MAX   1400 // замер показал ток на уровне 800 - 1000. Ставим порог кз с запасом 900 * 1.5
+// Если ток больше 600 или вообще 4095 -- значит просел шунт. Нормальный диапазон тока 400-500
+#define NO_DS_HEATER_CURR_MIN   400
+#define NO_DS_HEATER_CURR_MAX   650
+/* Ток почти нулевой: аппаратный регулятор отключил нагрев. */
+#define HEATER_CURR_OFF_MAX      20
+/* Сколько секунд электрод может остывать без повторного нагрева,
+   прежде чем считать, что с его вынули. */
+#define HEATER_COOL_WARN_S        15
+/* Сколько секунд без нагрева — считаем, что электродов нет. */
+#define HEATER_NO_ELECTRODE_S    60
+
 
 #define HEATER_CURR_NONE        5
 #define HEATER_LEAK_MAX 		30
-#define HEATER_SHORT_MAX  		NO_DS_HEATER_CURR_MAX
+#define HEATER_SHORT_MAX  		4000
 
 #define MEASURE_HIST_BUCKETS  	32
 #define MEASURE_HIST_WIDTH    	128
+/* Окно накопления гистограммы */
+#define HIST_WINDOW_S          300
 
 #define P1T_1 1249
 #define P1T_2 624
@@ -277,14 +288,43 @@ typedef struct {
 	uint16_t max;
 } current_t;
 
-/* Классификация значения тока — дерево с диаграммы.  */
 typedef enum {
-	CUR_UNDEF = 0,      /* значения разбросались — плохое значение */
-	CUR_SHORT,          /* ток выше предела — КЗ */
-	//CUR_DS_HEATER,      /* DS-heater: ток в рабочем диапазоне */
+	CUR_UNDEF = 0,      /* значение вне рабочего диапазона */
+	CUR_CURR_HIGH,      /* ток выше 600: шунт неисправен (проседает или оборван) */
 	CUR_NO_DS_HEATER,   /* no-DS-heater: электрод греет */
-	CUR_NO_DS_DONE,     /* no-DS-heater: нагрев достигнут, отключился сам */
+	CUR_NO_DS_DONE,     /* no-DS-heater: регулятор отключил нагрев, электрод остывает */
 } current_class_t;
+
+typedef enum {
+	WARN_NONE = 0,   /* предупреждения нет */
+	WARN_SHUNT,      /* ток выше нормы: неисправен измерительный шунт */
+	WARN_ADC,        /* ток выше нормы и неисправен канал АЦП */
+	WARN_NO_HEATING  /* электроды не греются: проверить электроды */
+} warn_kind_t;
+
+typedef struct {
+	const char *l1;   /* первая строка, CP1251 */
+	const char *l2;   /* вторая строка, CP1251 */
+	const char *en;   /* короткая надпись латиницей (экран измерений) */
+} warn_text_t;
+
+static const warn_text_t warn_texts[] = {
+  { NULL,
+	NULL,
+	""   }, 	/* WARN_NONE       */
+
+  { "\xcd\xc5\xc8\xd1\xcf\xd0\xc0\xc2\xc5\xcd\x20\xd8\xd3\xcd\xd2",
+		  "",
+		  "SHUNT FAULT"    }, 	/* WARN_SHUNT: НЕИСПРАВЕН ШУНТ */
+
+  { "\xcd\xc5\xc8\xd1\xcf\xd0\xc0\xc2\xc5\xcd\x20\xc0\xd6\xcf",
+		  "",
+		  "ADC FAULT"      },	/* WARN_ADC:   НЕИСПРАВЕН АЦП */
+
+  { "\xcf\xd0\xce\xc2\xc5\xd0\xdc\xd2\xc5\x20\xdd\xcb\xc5\xca\xd2\xd0\xce\xc4\xdb",
+		  "",
+		  "CHECK ELECTRODES" }	/* WARN_NO_HEATING: ПРОВЕРЬТЕ ЭЛЕКТРОДЫ */
+};
 
 typedef struct {
 	uint8_t status;
@@ -308,6 +348,9 @@ typedef struct {
 	uint32_t zero_cnt;         /* замеров с током ровно 0 */
 	uint32_t low_cnt;          /* замеров с током 1..NO_DS_HEATER_CURR_MAX */
 	uint32_t undef_cnt;        /* выборок, classified как плохие */
+	uint32_t off_ms;           /* сколько миллисекунд ток НЕ был в рабочем
+		                              диапазоне (электрод не греется). Сбрасывается
+		                              только когда ток в норме. */
 	current_class_t cls;       /* класс последней выборки */
 	current_class_t prev_cls;  /* предыдущая — для фиксации переходов */
 	bool trans;                /* класс изменился */
@@ -371,7 +414,7 @@ typedef struct {
 LogBuffer debug_log = {0};
 config_t config;
 procedure_t proc;
-electrod_t electrod1; // with ds !!!
+electrod_t electrod1;
 electrod_t electrod2;
 uint16_t current_leak;
 uint16_t adc_res[4];
@@ -390,26 +433,24 @@ procedure_t eeprom[7];
 
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc);
 uint16_t current_measurement(void);  // один замер канала АЦП (DMA+семафор)
-static current_class_t current_classify(uint16_t med_val, uint16_t max_val);
+static current_class_t current_classify(measure_t *m);
 static const char *current_class_str(current_class_t c);
+static warn_kind_t heat_warn_kind(const measure_t *m1, const measure_t *m2);
 //static void heater_type_update(heater_t *e, current_class_t cls); // класс -> e->type
 static uint16_t measure_median(const uint16_t *v, uint8_t n);
 static uint16_t measure_avg(const measure_t *m);
 static bool measure_electrode(uint8_t n, measure_t *m); // включить->выборка->статистика->класс->тип
 
 /* ==================== 2. НАГРЕВАТЕЛИ (новый слой) ==================== */
-
 static void heater_switch(uint8_t n, uint8_t on);
 static void heater_all_off(void);
-// static void heater_leak_check(void);               // оба выключить + замерить фон/утечку
 static void heater_short_protection(heater_t *e, uint16_t current); // КЗ: гасим, ERR_ON_MAX
 static bool heater_leak_check(void);
 static void check_heater(uint8_t n);
 
 /* ==================== 3. ЭКРАН ==================== */
-
-static void DrawCurrents(void);                          // строка I1/I2/LEAK/типы
 static void display_log(void);                           // экран лога
+static void DrawWarning (void);                          // ВРЕМЕННО: токи и состояния в рабочем режиме
 static void FillTriangle(void);
 static void FillSpeeker(int enable);
 static void DrawTemp(uint8_t type);                      // температура (электрод 1 — ds1820 один)
@@ -502,23 +543,92 @@ void vApplicationMallocFailedHook(void);
 void vApplicationGetIdleTaskMemory(StaticTask_t **, StackType_t **, uint32_t *);
 void vApplicationGetTimerTaskMemory(StaticTask_t **, StackType_t **, uint32_t *);
 
-/* Токи нагревателей в кодах АЦП + ток утечки.
-   Нужна для контроля порогов в натуре: значения сильно зависят от
-   конкретной партии электродов, шунта и питания.
-   Кадр перерисовывается раз в секунду (задача секунд даёт screen_refresh),
-   поэтому значения обновляются. */
-static void DrawCurrents(void) {
-	char str[40];
+/* Предупреждения — по-русски.
+   Кириллица есть только в шрифтах проекта: GUI_FontCourierNew36_Bold_Cirillic
+   (шаг символа 19 px), GUI_FontCourierNew47 (25 px) и
+   GUI_FontCourierNew18_Bold_Cirillic (10 px) — последний сделан уменьшением
+   36-пиксельного вдвое, в него надпись влезает в полосу над кружком.
+   Строки записаны в кодировке CP1251, как остальные надписи экрана
+   («Курс», «завершены»). Файл исходника в UTF-8, поэтому русский текст
+   писать именно кодами — иначе на экране будет мусор. */
+extern GUI_CONST_STORAGE GUI_FONT GUI_FontCourierNew36_Bold_Cirillic;
+extern GUI_CONST_STORAGE GUI_FONT GUI_FontCourierNew22_Bold_Cirillic;
 
-	GUI_SetFont(&GUI_Font6x8);
+
+/* Геометрия надписи в шрифте Courier New 18: базовая линия на 13 px от
+   верха строки, прописные занимают 10 px (краска с 3-го по 12-й ряд),
+   шаг символа 10 px.
+   Полоса 41..64 — под строкой статуса (краска до 36) и над кружком
+   запуска (с 65); на финальных экранах — над заголовком (краска с 82).
+   Полоса пуста, поэтому её можно чистить локально: экран не мигает. */
+#define WARN_BAND_TOP    41   /* верх полосы */
+#define WARN_BAND_BOT    64   /* низ полосы */
+#define WARN_TEXT_Y      43   /* верх первой строки: краска 41..52 */
+#define WARN_LINE_STEP   12   /* шаг между строками: краска 53..64 */
+
+static void DrawWarning(void) {
+	warn_kind_t kind;
+	const warn_text_t *t;
+	int x1, x2, w1, w2;
+	int sx = GUI_GetScreenSizeX();
+	static warn_kind_t warn_was = WARN_NONE;
+	GUI_COLOR col;
+
+	kind = heat_warn_kind(&meas1, &meas2);
+	{
+		if (kind != warn_was) {
+			warn_was = kind;
+			/* Надпись появилась, исчезла или сменилась — чистим ТОЛЬКО
+			   полосу. Экран целиком не перерисовываем, поэтому не мигает. */
+			col = GUI_GetColor();
+			GUI_SetColor(GUI_DARKGREEN);
+			GUI_FillRect(0, WARN_BAND_TOP, sx - 1, WARN_BAND_BOT);
+			GUI_SetColor(col);
+		}
+	}
+	if (kind == WARN_NONE) {
+		return;                             /* предупреждения нет */
+	}
+
+	t = &warn_texts[kind];
+	GUI_SetFont(&GUI_FontCourierNew22_Bold_Cirillic);
+	GUI_SetColor(GUI_RED);
+	w1 = GUI_GetStringDistX(t->l1);
+	w2 = GUI_GetStringDistX(t->l2);
+	x1 = (sx - w1) / 2;                      /* каждая строка по центру */
+	x2 = (sx - w2) / 2;
+	GUI_DispStringAt(t->l1, x1, WARN_TEXT_Y);
+	GUI_DispStringAt(t->l2, x2, WARN_TEXT_Y + WARN_LINE_STEP);
 	GUI_SetColor(GUI_WHITE);
-
-	sprintf(str, "I1:%03u I2:%03u LEAK:%03u",
-			electrod1.heater.current.val,
-			electrod2.heater.current.val,
-			current_leak);
-	GUI_DispStringAt(str, 10, 300);
 }
+
+//   иначе рамка останется на месте. */
+//static void DrawWarning(void) {
+//	char warn_buf[48];
+//	const char *w;
+//	int tw, x0;
+//	int sx = GUI_GetScreenSizeX();
+//	static uint8_t warn_was;
+//
+//	w = heat_warn_text(warn_buf, sizeof(warn_buf), &meas1, &meas2);
+//	{
+//		uint8_t warn_now = (w[0] != 0) ? 1 : 0;
+//
+//		if (warn_now != warn_was) {
+//			warn_was = warn_now;
+//			screen_change = 1;            /* экран перерисуется целиком */
+//		}
+//	}
+//	if (w[0] != 0) {
+//		GUI_SetFont(&GUI_Font20B_ASCII);
+//		GUI_SetColor(GUI_RED);
+//		tw = GUI_GetStringDistX(w);
+//		x0 = (sx - (tw + 16)) / 2;
+//		GUI_DrawRect(x0, 96, x0 + tw + 15, 96 + 30);
+//		GUI_DispStringAt(w, x0 + 8, 102);
+//	}
+//}
+
 
 // Функция добавления записи в лог
 void add_debug_log(const char* format, ...) {
@@ -641,10 +751,18 @@ void FillSpeeker(int enable) {
 }
 
 void DrawTemp(uint8_t type) {
-	char str[10];
-	/* Тип один — новый электрод, ds1820 в нём нет: температуру нечем
-	   мерить, показываем "нагрев". */
+	char str[12];
 	(void) type;
+
+	if ((electrod1.heater.status == STATUS_ERR)
+			|| (electrod2.heater.status == STATUS_ERR)) {
+		sprintf(str, "DEV FAULT");
+		GUI_SetColor(GUI_RED);
+		GUI_DispStringAt(str, 20, 200);
+		GUI_SetColor(GUI_WHITE);
+		return;
+	}
+
 	if ( show_temp_blynk == 1 ) {
 		if (show_temp_state == 1) {
 			sprintf(str, "\xcd\xc0\xc3\xd0\xc5\xc2");  // нагрев
@@ -879,7 +997,7 @@ void readConfig(void) {
 	for (uint8_t i = 0; i < 20; i++) {
 		config.device_name[i] = *(uint8_t*) (address++);
 	}
-	config.speeaker_enabled = false;
+	config.speeaker_enabled = true;
 	config.debug_enabled = false;
 }
 
@@ -1408,35 +1526,125 @@ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc) {
 	portYIELD_FROM_ISR(hp);       /* сразу переключиться на задачу */
 }
 
+/* КЛАСС ТОКА И СОСТОЯНИЕ ОСТЫВАНИЯ — единственное место в проекте, где
+   меняется класс и счётчик остывания. Экран и лог только читают.
+   Класс решается здесь и сразу, с учётом предыдущего состояния:
+   ничего не назначается «назад».
 
-/* Классификация тока. Тип один (новый электрод), ветки DS нет.
-   noDS       — электрод греет (ток в рабочем диапазоне)
-   noDS_DONE  — тока нет: электрод нагрелся и отключился сам
-   SHORT      — ток выше аварийного предела
-   undef      — значение вне диапазонов */
-static current_class_t current_classify(uint16_t med_val, uint16_t max_val) {
-	if (max_val > HEATER_SHORT_MAX) {
-		return CUR_SHORT;                       /* КЗ */
+   Переходы:
+     CUR_NO_DS_DONE — только из CUR_NO_DS_HEATER (нагрев закончился);
+     CUR_UNDEF      — из CUR_NO_DS_DONE после минуты без тока,
+                      либо стартовое значение (ток ещё не нормализовался);
+     выход из CUR_UNDEF — только в CUR_NO_DS_HEATER (ток вернулся в норму). */
+static current_class_t current_classify(measure_t *m) {
+	current_class_t prev = m->cls;   /* состояние до этого такта */
+
+	if (m->med > NO_DS_HEATER_CURR_MAX) {
+		m->cls = CUR_CURR_HIGH;        /* ток выше нормы — шунт неисправен */
+
+	} else if (m->med >= NO_DS_HEATER_CURR_MIN) {
+		m->cls = CUR_NO_DS_HEATER;     /* электрод греет (400…650) */
+		m->off_ms = 0;                 /* нагрев пошёл — счётчик сброс */
+
+	} else {
+		/* Тока нет (0…20) или тока мало (21…399) — остывание. */
+		if (prev == CUR_NO_DS_HEATER) {
+			/* Нагрев только что закончился — первая секунда остывания */
+			m->cls = CUR_NO_DS_DONE;
+			m->off_ms = 1000;
+
+		} else if (prev == CUR_NO_DS_DONE) {
+			/* Остывание продолжается. Минута без тока — электродов нет. */
+			m->off_ms += 1000;         /* цикл замера — раз в секунду */
+			if (m->off_ms >= (uint32_t) HEATER_NO_ELECTRODE_S * 1000U) {
+				m->cls = CUR_UNDEF;    /* минута без тока — электродов нет */
+			} else {
+				m->cls = CUR_NO_DS_DONE;       /* остывание */
+			}
+
+		} else {
+			/* prev == CUR_UNDEF: электродов нет (или при включении, пока
+			   ток не нормализовался) — держим состояние, счётчик стоит. */
+			m->cls = CUR_UNDEF;
+		}
 	}
-	if (max_val <= HEATER_CURR_NONE) {
-		return CUR_NO_DS_DONE;                 /* тока нет — отключился */
+
+	m->prev_cls = prev;
+	m->trans = (m->cls != m->prev_cls);
+	if (m->cls == CUR_UNDEF) {
+		m->undef_cnt++;
 	}
-	if ((med_val >= NO_DS_HEATER_CURR_MIN)
-			&& (med_val <= NO_DS_HEATER_CURR_MAX)) {
-		return CUR_NO_DS_HEATER;               /* электрод греет */
-	}
-	return CUR_UNDEF;                          /* значение вне диапазонов */
+	return m->cls;
 }
 
 static const char *current_class_str(current_class_t c) {
+
 	switch (c) {
-	case CUR_SHORT:        return "SHORT";
-	case CUR_NO_DS_HEATER: return "heating";
-	case CUR_NO_DS_DONE:   return "off";
-	case CUR_UNDEF:    	   return "undef";
+	case CUR_CURR_HIGH: 	return "bad shunt";
+	case CUR_NO_DS_HEATER: 	return "heating";
+	case CUR_NO_DS_DONE: 	return "cooling";
+	case CUR_UNDEF: 		return "undef";
+	default: 			   	return "?";
 	}
-	return "?";
 }
+
+/* Опорный канал VREFINT при VDDA = 3.3 В даёт около 1500
+   (1.2 В / 3.3 В * 4095). 0 или предел АЦП — АЦП неисправен,
+   и тогда дело не в шунте. */
+static bool adc_is_ok(void) {
+	uint16_t vref = adc_res[2];
+
+	return (vref > 1000) && (vref < 2500);
+}
+
+/* Какое предупреждение показывать. Текст не возвращаем — его выбирает
+   вызывающий по виду предупреждения (см. таблицу warn_texts).
+   Предупреждение «электроды не греются» живёт, пока хотя бы один электрод
+   ждёт тока больше 15 с; на 60-й секунде электрод уходит в CUR_UNDEF —
+   предупреждение исчезает само. */
+static warn_kind_t heat_warn_kind(const measure_t *m1, const measure_t *m2) {
+
+	uint32_t off1 = m1->off_ms;
+	uint32_t off2 = m2->off_ms;
+
+	if ((m1->cls == CUR_CURR_HIGH) || (m2->cls == CUR_CURR_HIGH)) {
+		return adc_is_ok() ? WARN_SHUNT : WARN_ADC;
+	}
+	if (((m1->cls == CUR_NO_DS_DONE)
+				&& (off1 >= (uint32_t) HEATER_COOL_WARN_S * 1000U))
+			|| ((m2->cls == CUR_NO_DS_DONE)
+				&& (off2 >= (uint32_t) HEATER_COOL_WARN_S * 1000U))) {
+		return WARN_NO_HEATING;
+	}
+	return WARN_NONE;
+}
+//static const char *heat_warn_text(char *buf, uint32_t n,
+//		const measure_t *m1, const measure_t *m2) {
+//
+//	uint32_t off1 = m1->off_ms;
+//	uint32_t off2 = m2->off_ms;
+//
+//	if ((m1->cls == CUR_CURR_HIGH) || (m2->cls == CUR_CURR_HIGH)) {
+//		if (adc_is_ok()) {
+//			snprintf(buf, n, "%s", "SHUNT FAULT");
+//		} else {
+//			snprintf(buf, n, "%s", "ADC FAULT");
+//		}
+//	} else if (((m1->cls == CUR_NO_DS_DONE)
+//				&& (off1 >= (uint32_t) HEATER_COOL_WARN_S * 1000U))
+//			|| ((m2->cls == CUR_NO_DS_DONE)
+//				&& (off2 >= (uint32_t) HEATER_COOL_WARN_S * 1000U))) {
+//		/* Предупреждение живёт, пока хотя бы один электрод ждёт тока
+//		   больше 15 с. На 60-й секунде электрод уходит в CUR_UNDEF —
+//		   предупреждение исчезает само. */
+//		snprintf(buf, n, "%s", "CHECK ELECTRODES");
+//	} else {
+//		buf[0] = 0;
+//	}
+//
+//	return buf;
+//}
+
 
 /* Медиана выборки — устойчива к единичным провалам. */
 static uint16_t measure_median(const uint16_t *v, uint8_t n) {
@@ -1562,23 +1770,6 @@ static bool measure_electrode(uint8_t n, measure_t *m) {
 	for (uint8_t i = 0; (i < measure_samples) && (i < MEASURE_SAMPLES); i++) {
 		v = current_measurement();
 
-		/* ---- КЗ: реагируем сразу, не дожидаясь конца выборки ---- */
-		if (v > HEATER_SHORT_MAX) {
-#if !HEATER_MEASURE_MODE
-			/* Рабочий режим: гасим нагрев и прекращаем выборку. */
-			heater_short_protection(e, v);
-			e->current.val = v;
-			m->prev_cls = m->cls;
-			m->cls = CUR_SHORT;
-			m->trans = (m->cls != m->prev_cls);
-			return false;               /* выборка прервана */
-#endif
-			/* РЕЖИМ ИЗМЕРЕНИЙ: выборку НЕ прерываем и нагрев НЕ
-			   блокируем — пороги ещё неизвестны, а нам нужны реальные
-			   значения тока. Значение всё равно запишется ниже,
-			   а метка "SHORT" появится в current_classify(). */
-		}
-
 		m->buf[cnt++] = v;
 		m->sample_cnt++;
 		m->sum += v;
@@ -1615,19 +1806,20 @@ static bool measure_electrode(uint8_t n, measure_t *m) {
 	}
 
 	m->med = measure_median(m->buf, cnt);
+	current_classify(m);
 
-	/* Классификация выборки — единственное место, где это делается */
-	m->prev_cls = m->cls;
-	m->cls = current_classify(m->med, m->max);
-	m->trans = (m->cls != m->prev_cls);
-	if (m->cls == CUR_UNDEF) {
-		m->undef_cnt++;
+	/* Окно накопления гистограммы */
+	if (m->sample_cnt >= (uint32_t) (MEASURE_SAMPLES * HIST_WINDOW_S)) {
+		for (uint8_t b = 0; b < MEASURE_HIST_BUCKETS; b++) {
+			m->hist[b] = 0;
+		}
+		m->sample_cnt = 0;
+		m->sum = 0;
 	}
 
 	/* Результат, статус, класс и тип — в тот электрод, который меряли */
 	e->current.val = m->val;
 	e->adc.status = current_ok ? STATUS_OK : STATUS_ERR;
-//	heater_type_update(e, m->cls);
 
 	return true;
 }
@@ -1655,6 +1847,8 @@ static void DrawHist(const uint32_t *hist, int x0, int y0, int h) {
 
 static void DrawMeasure(void) {
 	char str[48];
+	//char warn_buf[48];
+	const char *w;
 	int sx = GUI_GetScreenSizeX();
 	int sy = GUI_GetScreenSizeY();
 
@@ -1671,8 +1865,21 @@ static void DrawMeasure(void) {
 	/* Легенда: что означает каждое значение (шрифт 6x8) */
 	GUI_SetFont(&GUI_Font6x8);
 	GUI_SetColor(GUI_LIGHTGRAY);
+	//w = heat_warn_text(warn_buf, sizeof(warn_buf), &meas1, &meas2);
+	w = warn_texts[heat_warn_kind(&meas1, &meas2)].en;
+
 	GUI_DispStringAt("E1,E2=electrode I=current [min..max]", 8, 17);
-	GUI_DispStringAt("M=median LEAK=leak Z=zeros", 8, 26);
+	if (w[0] != 0) {
+		GUI_SetColor(GUI_RED);
+		snprintf(str, sizeof(str), "%-34s", w);
+		GUI_DispStringAt(str, 8, 26);
+		GUI_SetColor(GUI_LIGHTGRAY);
+	} else {
+		/* Ширина строки постоянная (34 символа), как у строки
+		   предупреждения, — иначе остаётся хвост прежней надписи. */
+		snprintf(str, sizeof(str), "%-34s", "M=median LEAK=leak Z=zeros");
+		GUI_DispStringAt(str, 8, 26);
+	}
 
 	/* ---- Данные (шрифт 8x16, шаг строки 17 px) ---- */
 	GUI_SetFont(&GUI_Font8x16);
@@ -1692,49 +1899,43 @@ static void DrawMeasure(void) {
 	   с нулевым током (0 = греет, 16 = отключился) */
 	/* V: — значение опорного канала VREFINT (должно быть ~3000).
 	   Если и оно 4095 — сломан весь канал чтения, а не токовый вход. */
-	sprintf(str, "LEAK%4u  Z%lu/%lu  V:%u",
+	sprintf(str, "LEAK%4u  Z %2lu/%2lu  V:%4u",
 			meas_bg, meas1.zero_cnt, meas2.zero_cnt, adc_res[2]);
 	GUI_DispStringAt(str, 8, 70);
 
-	/* Состояние электродов. При смене класса мигает переход "было -> стало". */
-	if (meas1.trans) {
-		sprintf(str, "E1 %s->%s", current_class_str(meas1.prev_cls),
-				current_class_str(meas1.cls));
-	} else {
-		sprintf(str, "E1 %s", current_class_str(meas1.cls));
-	}
-	GUI_DispStringAt(str, 8, 87);
+	/* Состояние всегда одной длины; сам переход показан в строке LAST
+	   (она записывается навсегда). */
+	sprintf(str, "E1 %-10s %3lus", current_class_str(meas1.cls),
+			(uint32_t) (meas1.off_ms / 1000));
+	GUI_DispStringAt(str, 10, 87);
 
-	if (meas2.trans) {
-		sprintf(str, "E2 %s->%s", current_class_str(meas2.prev_cls),
-				current_class_str(meas2.cls));
-	} else {
-		sprintf(str, "E2 %s", current_class_str(meas2.cls));
-	}
-	GUI_DispStringAt(str, 8, 104);
+	sprintf(str, "E2 %-10s %3lus", current_class_str(meas2.cls),
+			(uint32_t) (meas2.off_ms / 1000));
+	GUI_DispStringAt(str, 10, 104);
 
 	/* Последний переход: в какой класс ушли, при каком токе, на какой
 	   секунде. Хранится постоянно — видно и через секунды после события. */
 	if (meas1.trans_ms == 0) {
-		sprintf(str, "LAST1  ---        t:   0s");
+		sprintf(str, "%-28s", "LAST1  ---        t:   0s");
 	} else {
-		sprintf(str, "LAST1 %-7s I%4u t:%3lus",
+		sprintf(str, "LAST1 %-9s I%4u t:%3lus",
 				current_class_str(meas1.trans_to), meas1.trans_val,
 				(uint32_t) (meas1.trans_ms / 1000));
 	}
 	GUI_DispStringAt(str, 8, 121);
 
 	if (meas2.trans_ms == 0) {
-		sprintf(str, "LAST2  ---        t:   0s");
+		sprintf(str, "%-28s", "LAST2  ---        t:   0s");
 	} else {
-		sprintf(str, "LAST2 %-7s I%4u t:%3lus",
+		sprintf(str, "LAST2 %-9s I%4u t:%3lus",
 				current_class_str(meas2.trans_to), meas2.trans_val,
 				(uint32_t) (meas2.trans_ms / 1000));
 	}
 	GUI_DispStringAt(str, 8, 138);
 
 	/* Гистограммы: слева подпись "E1"/"E2", сама гистограмма правее.
-	   Это распределение всех замеров тока за всё время работы. */
+		   Это распределение замеров тока за последние HIST_WINDOW_S секунд.
+		   Гистограмма занимает свою полосу (y=155…233) — текст не закрывает. */
 	GUI_SetColor(GUI_DARKGREEN);
 	GUI_FillRect(32, 155, 32 + MEASURE_HIST_BUCKETS * 6, 155 + 36);
 	GUI_FillRect(32, 197, 32 + MEASURE_HIST_BUCKETS * 6, 197 + 36);
@@ -1798,7 +1999,20 @@ static void check_heater(uint8_t n) {
 		return;
 	}
 
-	measure_electrode(n, m);            /* гасит соседа, включает N, меряет */
+	measure_electrode(n, m);
+
+	/* Шунт неисправен (ток выше нормы: проседает или оборван).
+	   Работу прекращаем до перезагрузки прибора: нагрева нет, прибор
+	   нерабочий. */
+	if (m->cls == CUR_CURR_HIGH) {
+		heater_all_off();
+		e->heater.status = STATUS_ERR;
+		e->heater.err.state = ERR_ON_MAX;
+		e->heater.err.val = m->val;
+		heater_blocked = true;/* работа не возобновится */
+		xSemaphoreGive(screen_refresh);
+		return;
+	}
 
 	/* Запоминаем последний переход класса: он остаётся на экране
 	   постоянно, а не только на один цикл. */
@@ -1808,82 +2022,31 @@ static void check_heater(uint8_t n) {
 		m->trans_ms = HAL_GetTick();
 	}
 
-#if HEATER_MEASURE_MODE
-	/* РЕЖИМ ИЗМЕРЕНИЙ: пороги ещё неизвестны — по току решений не
-	   принимаем, только записываем значения. */
 	e->heater.status = STATUS_OK;
 	e->heater.err.state = ERR_NO;
-#else
-	/* Тип один — новый электрод (no-DS-heater). Он регулирует себя сам.
-	   Ток выше максимума — КЗ.
-	   ВНИМАНИЕ: ток ниже минимума здесь НЕ является ошибкой — у нового
-	   электрода это штатное состояние "нагрелся и отключился". */
-	if (e->heater.current.val > NO_DS_HEATER_CURR_MAX) {
-		heater_all_off();
-		e->heater.status = STATUS_ERR;
-		e->heater.err.state = ERR_ON_MAX;
-		e->heater.err.val = e->heater.current.val;
-		return;
-	}
-
-	e->heater.status = STATUS_OK;
-	e->heater.err.state = ERR_NO;
-#endif
 }
 
 void electrod_init(void) {
 	electrod1.pulse.state = STATE_OFF;
 	electrod1.heater.dallas.temperature = TEMPERATURE_MIN;
-	// sprintf(electrod1.heater.dallas.temperature_str, "%d °C" ,TEMPERATURE_MIN);
-	electrod1.heater.status = STATUS_INITIAL; //STATUS_OK;
+	electrod1.heater.status = STATUS_INITIAL;
 	electrod1.heater.err.state = ERR_NO;
 	electrod1.heater.err.val = 0;
-	electrod1.heater.current.val = 0; // у второго эта инициализация есть а здесь не было. Добавила
-	electrod1.heater.dallas.status = STATUS_INITIAL; // STATUS_OK;
+	electrod1.heater.current.val = 0;
+	electrod1.heater.dallas.status = STATUS_INITIAL;
 	electrod1.heater.pid.state = STATE_OFF;
 	electrod1.heater.state = STATE_OFF;
-//	electrod1.heater.current.min = 30;
-//	electrod1.heater.current.max = 600;
 
 	electrod2.pulse.state = STATE_OFF;
 	electrod2.heater.dallas.temperature = TEMPERATURE_MIN;
-	electrod2.heater.status = STATUS_INITIAL; // STATUS_OK;
+	electrod2.heater.status = STATUS_INITIAL;
 	electrod2.heater.err.state = ERR_NO;
 	electrod2.heater.err.val = 0;
 	electrod2.heater.current.val = 0;
-	electrod2.heater.dallas.status = STATUS_INITIAL ;//STATUS_OK;
+	electrod2.heater.dallas.status = STATUS_INITIAL;
 	electrod2.heater.pid.state = STATE_OFF;
 	electrod2.heater.state = STATE_OFF;
-	// пороги электродов по идее идентичны
-//	electrod2.heater.current.min = 30;
-//	electrod2.heater.current.max = 600;
-
-	/* MX_FREERTOS_Init() выполняется до osKernelStart(),
-	   а osDelay() до старта планировщика -> HardFault (pxCurrentTCB == NULL).
-	   Пины нагревателей и так выключены: gpio.c:56 -> GPIO_PIN_RESET. */
-	// heater_all_off();
-
 }
-
-//void heater_definition() {
-//	/*
-//	 heater_type тип нагревателя электрода:
-//	 1 - нагреватель с внутренней термостабилизацией. 12 вольт включено постоянно
-//	 2 - управление нагревателем по DS. При ошибке DS нагрев переходит на 50%.
-//	 */
-//
-//	// Отключаем pid
-//	electrod1.heater.pid.state = STATE_OFF;
-//	electrod2.heater.pid.state = STATE_OFF;
-//
-//	// определяем тип нагревателя
-//	heater1_on();
-//	// выключаем нагреватель
-//	heater_all_off();
-//	electrod1.heater.pid.state = STATE_ON;
-//	electrod2.heater.pid.state = STATE_ON;
-//}
-
 
 void heater_test_and_detect(void) {
 	electrod1.heater.pid.state = STATE_OFF;
@@ -1896,21 +2059,12 @@ void heater_test_and_detect(void) {
 	electrod1.heater.err.val = 0;
 	electrod2.heater.err.val = 0;
 
-	/* 1. Контроль КЗ: оба нагревателя выключены — тока быть не должно */
+	heater_leak_check();
 
-	//  просто проверяем, при умеренной утечке ничего не делдаем
-	 heater_leak_check();
-
-
-	/* 2. Электрод 1 (электрод 2 на время замера выключен).
-	   	   Тип один — новый электрод. Годятся все штатные состояния:
-	     CUR_NO_DS_HEATER — ток в рабочем диапазоне, электрод греет,
-	     CUR_NO_DS_DONE   — тока нет, электрод нагрелся и отключился.
-	   Не годятся CUR_SHORT (КЗ) и CUR_UNDEF (значение вне диапазонов). */
 	if (!measure_electrode(1, &meas1)) {
-		return;                                  /* КЗ — уже обработано */
+		return;
 	}
-	if (meas1.cls == CUR_SHORT) {
+	if (meas1.cls == CUR_CURR_HIGH) {
 		heater_all_off();
 		electrod1.heater.status = STATUS_ERR;
 		electrod1.heater.err.val = electrod1.heater.current.val;
@@ -1919,12 +2073,11 @@ void heater_test_and_detect(void) {
 		return;
 	}
 
-	/* 3. Электрод 2 (электрод 1 на время замера выключен) */
 	if (!measure_electrode(2, &meas2)) {
-		return;                                  /* КЗ — уже обработано */
+		return;
 	}
 
-	if (meas2.cls == CUR_SHORT) {
+	if (meas2.cls == CUR_CURR_HIGH) {
 		heater_all_off();
 		electrod2.heater.status = STATUS_ERR;
 		electrod2.heater.err.val = electrod2.heater.current.val;
@@ -1938,70 +2091,6 @@ void heater_test_and_detect(void) {
 	electrod1.heater.pid.state = STATE_ON;
 	electrod2.heater.pid.state = STATE_ON;
 }
-//
-//void _heater_test(void) {
-//	// Отключаем pid
-//	electrod1.heater.pid.state = STATE_OFF;
-//	electrod2.heater.pid.state = STATE_OFF;
-//
-//	// Сбрасываем статус
-//	electrod1.heater.status = STATUS_OK;
-//	electrod2.heater.status = STATUS_OK;
-//	electrod1.heater.err.state = ERR_NO;
-//	electrod2.heater.err.state = ERR_NO;
-//	electrod1.heater.err.val = 0;
-//	electrod2.heater.err.val = 0;
-//	// выключаем нагреватель
-//	heater_all_off();
-//	// проверяем на КЗ
-//
-//	// тока не должно быть
-//	if (electrod1.heater.current.val > electrod1.heater.current.min) {
-//		electrod1.heater.err.val = electrod1.heater.current.val;
-//		electrod1.heater.err.state = ERR_OFF_TEST;
-//		electrod1.heater.status = STATUS_ERR;
-//		return;
-//	}
-//
-//	if (electrod2.heater.current.val > electrod2.heater.current.min) {
-//		electrod2.heater.err.val = electrod2.heater.current.val;
-//		electrod2.heater.err.state = ERR_OFF_TEST;
-//		electrod2.heater.status = STATUS_ERR;
-//		return;
-//	}
-//
-//	if (config.heater_type == HEATER_WITH_DS) { // неизвестен до выполнения методов  heater[X]_on()
-//		// проверяем нагреватель1
-//		heater1_on();
-//		if ((electrod1.heater.current.val < electrod1.heater.current.min)
-//				|| (electrod1.heater.current.val > electrod1.heater.current.max)) {
-//			heater_all_off();
-//			electrod1.heater.status = STATUS_ERR;
-//			electrod1.heater.err.val = electrod1.heater.current.val;
-//			electrod1.heater.err.state = ERR_ON_TEST;
-//			xSemaphoreGive(screen_refresh);
-//			return;
-//		}
-//		// проверяем нагреватель2
-//		heater2_on();
-//		if ((electrod2.heater.current.val < electrod2.heater.current.min)
-//				|| (electrod2.heater.current.val > electrod2.heater.current.max)) {
-//			heater_all_off();
-//			electrod2.heater.status = STATUS_ERR;
-//			electrod2.heater.err.val = electrod2.heater.current.val;
-//			electrod2.heater.err.state = ERR_ON_TEST;
-//			xSemaphoreGive(screen_refresh);
-//			return;
-//		}
-//	}
-//
-//	heater_all_off();
-//
-//	electrod1.heater.pid.state = STATE_ON;
-//	electrod2.heater.pid.state = STATE_ON;
-//
-//	return;
-//}
 
 void prog2str(uint8_t prog) {
 	switch (prog) {
@@ -2526,14 +2615,18 @@ void StartTask05(void const *argument) {
 	int screenShiftY = 15;
 	for (;;) {
 		//  GRAPHICS_MainTask
-		xSemaphoreTake(screen_refresh, portMAX_DELAY);
+		//xSemaphoreTake(screen_refresh, portMAX_DELAY);
+		if (xSemaphoreTake(screen_refresh, pdMS_TO_TICKS(40)) != pdTRUE) {
 
+					continue;
+				}
 		if (screen_change == 1) {
 			GUI_SetBkColor(GUI_DARKGREEN);
 			GUI_Clear();
 			GUI_SetFont(&GUI_FontCourierNew36_Bold_Cirillic);
 			screen_change = 0;
 		}
+
 		if (screen == SCREEN_PAUSE) {
 			// Статус нагревателя
 			DrawStatusHeater();
@@ -2559,7 +2652,8 @@ void StartTask05(void const *argument) {
 			if (tr == 0) {
 				DrawTimeProc();
 				tr = 1;
-			} else {
+			}
+			else {
 				ClearTimeProc();
 				tr = 0;
 			}
@@ -2571,7 +2665,6 @@ void StartTask05(void const *argument) {
 			GUI_Clear();
 			DrawMeasure();
 		}
-
 		else if (screen == SCREEN_START) {
 			// Статус нагревателя
 			DrawStatusHeater();
@@ -2594,19 +2687,21 @@ void StartTask05(void const *argument) {
 			sprintf(str, "%03d", proc.cnt);
 			GUI_DispStringAt(str, 240, 10);
 			DrawTimeProc();
-			DrawCurrents();
-		} else if (screen == SCREEN_COURSE) {
+		}
+		else if (screen == SCREEN_COURSE) {
 			// Номер курса
 			GUI_SetFont(&GUI_FontCourierNew47);
 			GUI_SetColor(GUI_WHITE);
 			sprintf(str, "\xca\xf3\xf0\xf1\x20\x4e\x20%d", proc.course);
 			GUI_DispStringAt(str, 60, 90);
-		} else if (screen == SCREEN_PAUSE) {
+		}
+		else if (screen == SCREEN_PAUSE) {
 			GUI_SetFont(&GUI_FontCourierNew47);
 			GUI_SetColor(GUI_WHITE);
 			sprintf(str, "\xca\xf3\xf0\xf1\x20\x4e\x20%d", proc.course);
 			GUI_DispStringAt(str, 60, 90);
-		} else if (screen == SCREEN_RUN) {
+		}
+		else if (screen == SCREEN_RUN) {
 			// Статус нагревателя
 			DrawStatusHeater();
 			GUI_SetFont(&GUI_FontCourierNew36_Bold_Cirillic);
@@ -2628,27 +2723,30 @@ void StartTask05(void const *argument) {
 			sprintf(str, "%03d", proc.cnt);
 			GUI_DispStringAt(str, 240, 10);
 			DrawTimeProc();
-			DrawCurrents();
-		} else if (screen == SCREEN_PROC_END) {
+		}
+		else if (screen == SCREEN_PROC_END) {
 			// Процедура завершена
 			GUI_SetFont(&GUI_FontCourierNew47);
 			GUI_SetColor(GUI_LIGHTRED);
 
 			GUI_DispStringAt("\xcf\xf0\xee\xf6\xe5\xe4\xf3\xf0\xe0", 55, 70);
 			GUI_DispStringAt("\xe7\xe0\xe2\xe5\xf0\xf8\xe5\xed\xe0", 55, 120);
-		} else if (screen == SCREEN_END) {
+		}
+		else if (screen == SCREEN_END) {
 			// Курс завершен
 			GUI_SetFont(&GUI_FontCourierNew47);
 			GUI_SetColor(GUI_LIGHTRED);
 			GUI_DispStringAt("\xca\xf3\xf0\xf1", 105, 70);
 			GUI_DispStringAt("\xe7\xe0\xe2\xe5\xf0\xf8\xe5\xed", 65, 120);
-		} else if (screen == SCREEN_FULL_END) {
+		}
+		else if (screen == SCREEN_FULL_END) {
 			// Курсы завершены
 			GUI_SetFont(&GUI_FontCourierNew47);
 			GUI_SetColor(GUI_LIGHTRED);
 			GUI_DispStringAt("\xca\xf3\xf0\xf1\xfb", 100, 70);
 			GUI_DispStringAt("\xe7\xe0\xe2\xe5\xf0\xf8\xe5\xed\xfb", 50, 120);
-		} else if (screen == SCREEN_DIAG) {
+		}
+		else if (screen == SCREEN_DIAG) {
 			GUI_SetFont(&GUI_FontCourierNew36_Bold_Cirillic);
 			GUI_SetColor(GUI_WHITE);
 			// Программа
@@ -2681,9 +2779,14 @@ void StartTask05(void const *argument) {
 			// Частота
 			sprintf(str, "\xd7\xe0\xf1\xf2\xee\xf2\xe0\x20%02d", proc.f2);
 			GUI_DispStringAt(str, 20, 180 + screenShiftY);
-		} else if (screen == SCREEN_DEBUG) {
+		}
+		else if (screen == SCREEN_DEBUG) {
 			display_log();
 		}
+
+		/* Токи и состояния электродов — на всех рабочих экранах */
+		DrawWarning();
+
 		osDelay(1);
 	}
 #endif
